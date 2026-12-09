@@ -438,6 +438,9 @@ keeps matching while `deepseekXv4Yflash` is correctly rejected. Suffix tokens
 |------------------------------|-------|--------|--------------------|
 | `minimax/minimax-m2.7`       |  0.30 |   1.20 | `minimax[-_/.]m2\.7(?!\d)` |
 | `minimax/minimax-m3`         |  0.30 |   1.20 | `minimax[-_/.]m3(?!\d)` |
+| `minimax/minimax-m4`         |  0.80 |   3.10 | `minimax[-_/.]m4(?!\d)` |
+
+The [M4 endpoint listing](https://openrouter.ai/api/v1/models/minimax/minimax-m4/endpoints) prices cached reads at $0.05 per million tokens.
 
 ## Notes
 
