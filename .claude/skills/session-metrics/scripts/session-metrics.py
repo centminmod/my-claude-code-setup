@@ -43,7 +43,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError  # accessed as sm.ZoneInfo 
 # on disk (~9 MB → ~19 MB per typical session); acceptable for a developer-tool
 # cache. Version bump invalidates every existing user blob exactly once.
 _SCRIPT_VERSION = "1.1.0"
-_SKILL_VERSION  = "1.95.0"  # embedded in every export; bump when plugin version bumps
+_SKILL_VERSION  = "1.96.0"  # embedded in every export; bump when plugin version bumps
 # C.6: the date the built-in `_PRICING` table was last verified against the
 # published rate card (mirrors the "Snapshot:" comment below). Embedded in
 # every report so a reader can see how fresh the cost math is and decide
@@ -230,6 +230,16 @@ _PRICING: dict[str, dict[str, float]] = {
     "openai/gpt-6-astra":        {"input": 10.00, "output":  50.00, "cache_read": 1.00, "cache_write": 12.50, "cache_write_1h": 12.50},
     "openai/gpt-6-sol":          {"input":  2.00, "output":  10.00, "cache_read": 0.20, "cache_write": 2.50,  "cache_write_1h": 2.50},
     "openai/gpt-6-luna":         {"input":  0.10, "output":   0.50, "cache_read": 0.01, "cache_write": 0.125, "cache_write_1h": 0.125},
+    # OpenAI GPT-6.x point releases (v1.96.0; OpenRouter /api/v1/models,
+    # 2026-12-12): 6.1 Sol/Terra (2026-09-30 / 10-27), 6.2 Astra/Sol
+    # (2026-11-18), 6.3 Astra (2026-12-11). Unlike base GPT-6, cached input is
+    # 0.05x input; cache writes stay 1.25x input. `-pro` siblings share each
+    # tier's rate (same convention as GPT-5.6 / GPT-6).
+    "openai/gpt-6.3-astra":      {"input":  8.00, "output":  40.00, "cache_read": 0.40, "cache_write": 10.00, "cache_write_1h": 10.00},
+    "openai/gpt-6.2-astra":      {"input":  8.00, "output":  40.00, "cache_read": 0.40, "cache_write": 10.00, "cache_write_1h": 10.00},
+    "openai/gpt-6.2-sol":        {"input":  2.00, "output":  10.00, "cache_read": 0.10, "cache_write": 2.50,  "cache_write_1h": 2.50},
+    "openai/gpt-6.1-sol":        {"input":  2.00, "output":  10.00, "cache_read": 0.10, "cache_write": 2.50,  "cache_write_1h": 2.50},
+    "openai/gpt-6.1-terra":      {"input":  1.00, "output":   5.00, "cache_read": 0.05, "cache_write": 1.25,  "cache_write_1h": 1.25},
     # DeepSeek V4 dated snapshots + V4.1 Flash (v1.90.0; OpenRouter, 2026-09-23).
     # Distinct rates from the base V4 entries below, with billed cache reads
     # (no write premium, as kimi-k3). Dated keys precede their base key so the
@@ -428,6 +438,15 @@ _PRICING_PATTERNS: list[tuple[re.Pattern[str], dict[str, float]]] = [
     (re.compile(r"gpt-6[-_/.]astra\b",               re.I), _PRICING["openai/gpt-6-astra"]),
     (re.compile(r"gpt-6[-_/.]sol\b",                 re.I), _PRICING["openai/gpt-6-sol"]),
     (re.compile(r"gpt-6[-_/.]luna\b",                re.I), _PRICING["openai/gpt-6-luna"]),
+    # GPT-6.x point releases (v1.96.0) — the literal minor plus a mandatory
+    # separator is the digit guard (`gpt-6.33-astra` cannot match). A
+    # tier/minor pair with no key here (e.g. `gpt-6.3-sol`, `gpt-6.4-astra`)
+    # stays unknown: default + warning.
+    (re.compile(r"gpt-6\.3[-_/.]astra\b",            re.I), _PRICING["openai/gpt-6.3-astra"]),
+    (re.compile(r"gpt-6\.2[-_/.]astra\b",            re.I), _PRICING["openai/gpt-6.2-astra"]),
+    (re.compile(r"gpt-6\.2[-_/.]sol\b",              re.I), _PRICING["openai/gpt-6.2-sol"]),
+    (re.compile(r"gpt-6\.1[-_/.]sol\b",              re.I), _PRICING["openai/gpt-6.1-sol"]),
+    (re.compile(r"gpt-6\.1[-_/.]terra\b",            re.I), _PRICING["openai/gpt-6.1-terra"]),
     # DeepSeek V4 dated snapshots + V4.1 Flash — before the generic V4 patterns,
     # which would otherwise swallow them at base-V4 rates (`.` is in the
     # separator class, so `deepseek-v4.1-flash` used to match the V4 flash

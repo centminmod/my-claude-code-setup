@@ -3,6 +3,33 @@
 All notable changes to the session-metrics skill.
 Versions match the `plugin.json` / `marketplace.json` version field.
 
+## v1.96.0 — 2026-12-12
+
+### Recognise the GPT-6.x point releases, including GPT-6.3 Astra (minor)
+
+The GPT-6 tier regexes only match `gpt-6-<tier>`, so every point release
+(`gpt-6.3-astra`, `openai/gpt-6.2-sol`, …) fell to the Sonnet default ($3 /
+$15, cache read $0.30) with an unknown-model warning. Five releases now have
+their own keys at OpenRouter's rates (2026-12-12; input / output / cache read
+/ cache write, $ per 1M):
+
+| Model                 | Rate                     |
+|-----------------------|--------------------------|
+| `openai/gpt-6.3-astra`| 8.00 / 40.00 / 0.40 / 10.00 |
+| `openai/gpt-6.2-astra`| 8.00 / 40.00 / 0.40 / 10.00 |
+| `openai/gpt-6.2-sol`  | 2.00 / 10.00 / 0.10 / 2.50  |
+| `openai/gpt-6.1-sol`  | 2.00 / 10.00 / 0.10 / 2.50  |
+| `openai/gpt-6.1-terra`| 1.00 / 5.00 / 0.05 / 1.25   |
+
+- `_PRICING_PATTERNS` gains `gpt-6\.<minor>[-_/.]<tier>\b` per release, so
+  bare slugs, `openai/` IDs, `-pro` siblings (same rate) and `:tag` suffixes
+  resolve silently. Cache reads are 0.05× input, unlike base GPT-6's 0.1×.
+- Unkeyed pairs (`gpt-6.3-sol`, `gpt-6.4-astra`) and extra-digit minors
+  (`gpt-6.33-astra`) still price at the default with a warning.
+- `references/pricing.md` gains a GPT-6.x table and note. `tests/test_pricing.py`
+  adds a point-release test; the old `gpt-6.1-sol` separator-guard row moves
+  to `gpt-6.1-astra`.
+
 ## v1.95.0 — 2026-11-23
 
 ### Price GLM-4.5-Air; resolve `z-ai/glm-4.7` and `z-ai/glm-5` (minor)

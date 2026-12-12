@@ -383,6 +383,23 @@ keeps matching while `deepseekXv4Yflash` is correctly rejected. Suffix tokens
 > a bare `gpt-6` prices at default Sonnet rates **with** an unknown-model
 > warning.
 
+### OpenAI GPT-6.x point releases (OpenRouter, snapshot 2026-12-12)
+
+| Model ID                     | Input  | Output  | Cache read | Cache write | Regex pattern             |
+|------------------------------|--------|---------|------------|-------------|---------------------------|
+| `openai/gpt-6.3-astra`       |  8.00  |   40.00 |       0.40 |       10.00 | `gpt-6\.3[-_/.]astra\b`   |
+| `openai/gpt-6.2-astra`       |  8.00  |   40.00 |       0.40 |       10.00 | `gpt-6\.2[-_/.]astra\b`   |
+| `openai/gpt-6.2-sol`         |  2.00  |   10.00 |       0.10 |        2.50 | `gpt-6\.2[-_/.]sol\b`     |
+| `openai/gpt-6.1-sol`         |  2.00  |   10.00 |       0.10 |        2.50 | `gpt-6\.1[-_/.]sol\b`     |
+| `openai/gpt-6.1-terra`       |  1.00  |    5.00 |       0.05 |        1.25 | `gpt-6\.1[-_/.]terra\b`   |
+
+> **GPT-6.x (v1.96.0)**: point releases since base GPT-6 — 6.1 Sol and Terra,
+> 6.2 Astra and Sol, 6.3 Astra. Cached input is 0.05× input (base GPT-6 bills
+> 0.1×); cache writes stay 1.25× input. `-pro` siblings share each tier's rate.
+> Each regex pins its minor, so a minor/tier pair with no row here (e.g.
+> `gpt-6.3-sol`, `gpt-6.4-astra`) prices at default Sonnet rates **with** an
+> unknown-model warning.
+
 ### DeepSeek V4
 
 | Model ID                          | Input    | Output   | Cache read | Regex pattern |
