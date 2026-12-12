@@ -271,6 +271,8 @@ _PRICING: dict[str, dict[str, float]] = {
     "qwen/qwen3.7-plus":         {"input":  0.32,  "output":   1.28, "cache_read": 0.00, "cache_write": 0.00, "cache_write_1h": 0.00},
     # MiniMax M2.7
     "minimax/minimax-m2.7":      {"input":  0.30, "output":   1.20, "cache_read": 0.00, "cache_write": 0.00, "cache_write_1h": 0.00},
+    # MiniMax M4 (OpenRouter, 2026-12)
+    "minimax/minimax-m4":        {"input":  0.80, "output":   3.10, "cache_read": 0.05, "cache_write": 0.00, "cache_write_1h": 0.00},
     # MiniMax M3 (OpenRouter, 2026-06)
     "minimax/minimax-m3":        {"input":  0.30, "output":   1.20, "cache_read": 0.00, "cache_write": 0.00, "cache_write_1h": 0.00},
     # GLM-5-Turbo (Z.ai) — must precede glm-5 in prefix scan; regex guard also added below
@@ -480,6 +482,7 @@ _PRICING_PATTERNS: list[tuple[re.Pattern[str], dict[str, float]]] = [
     (re.compile(r"qwen3\.7(?!\d).*plus\b",           re.I), _PRICING["qwen/qwen3.7-plus"]),
     # MiniMax M2.7
     (re.compile(r"minimax[-_/.]m2\.7(?!\d)",         re.I), _PRICING["minimax/minimax-m2.7"]),
+    (re.compile(r"minimax[-_/.]m4(?!\d)",            re.I), _PRICING["minimax/minimax-m4"]),
     # MiniMax M3 (integer version; (?!\d) blocks an `m30`+ glue-on)
     (re.compile(r"minimax[-_/.]m3(?!\d)",            re.I), _PRICING["minimax/minimax-m3"]),
     # GLM-4.7-Flash before the `glm-4.7` prefix entry (v1.94.0)
