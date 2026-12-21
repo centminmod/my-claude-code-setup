@@ -50,6 +50,7 @@
 - **Verify before done:** Re-check each requirement. Run tests and lint. State what changed, what was verified, and what could not be
 - **File discipline:** Edit existing files in place. Do not create new files unless required. Clean up scratch files
 - **Safety:** Ask before destructive actions (deleting files/branches, force pushes, hard resets, --no-verify)
+- **Pull requests:** When asked to commit and push, use a branch and open a PR instead of pushing to the default branch, unless told otherwise. If before/after screenshots, diagrams or a short report would help reviewers, attach them with `gh pr-artifact publish <PR-URL> <report.md> [--attach <image>]`; if publishing fails, say so and move on. Never include secrets or private data
 - **Efficiency:** Parallelize independent tool calls; serialize dependent ones
 - **Tools:** Use `rg` not grep, `fd` not find. `tree` is not installed
 
