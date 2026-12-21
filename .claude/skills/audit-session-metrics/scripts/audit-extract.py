@@ -68,6 +68,7 @@ from typing import Any
 # audit-extract now prices them at $5. Audit impact estimates are
 # approximate by design; the under-direction is the safer drift mode.
 _INPUT_RATE_PER_M_BY_MODEL: tuple[tuple[str, float], ...] = (
+    ("claude-opus-5-6", 4.00),
     ("claude-opus-5-5", 4.00),
     ("claude-opus-4-9", 5.00),
     ("claude-opus-4-8", 5.00),
@@ -102,6 +103,7 @@ _INPUT_RATE_PER_M_BY_MODEL: tuple[tuple[str, float], ...] = (
     # Sonnet 5 is $2/M (v1.89.1) — below the bare `claude-sonnet` $3 needle, so
     # it needs its own major-only row (allow-listed in the drift guard's
     # ALLOWED_MAJOR_ONLY); `(?!\d)` keeps it off a hypothetical `claude-sonnet-50`.
+    ("claude-sonnet-5-6", 2.00),
     ("claude-sonnet-5-5", 2.00),
     ("claude-sonnet-5", 2.00),
     ("claude-sonnet", 3.00),

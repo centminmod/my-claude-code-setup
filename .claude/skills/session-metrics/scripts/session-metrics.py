@@ -43,7 +43,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError  # accessed as sm.ZoneInfo 
 # on disk (~9 MB → ~19 MB per typical session); acceptable for a developer-tool
 # cache. Version bump invalidates every existing user blob exactly once.
 _SCRIPT_VERSION = "1.1.0"
-_SKILL_VERSION  = "1.96.0"  # embedded in every export; bump when plugin version bumps
+_SKILL_VERSION  = "1.97.0"  # embedded in every export; bump when plugin version bumps
 # C.6: the date the built-in `_PRICING` table was last verified against the
 # published rate card (mirrors the "Snapshot:" comment below). Embedded in
 # every report so a reader can see how fresh the cost math is and decide
@@ -75,6 +75,8 @@ _PRICING: dict[str, dict[str, float]] = {
     # 0.1x). Needs its own key listed BEFORE the bare-major `claude-opus-5`,
     # otherwise the prefix sweep bills `claude-opus-5-5` (and its `[1m]` /
     # date forms) at the $5/$25 Opus 5 rate — a 25% over-count.
+    # Opus 5.6 (v1.97.0) bills exactly as Opus 5.5; same key-order requirement.
+    "claude-opus-5-6":           {"input":  4.00, "output": 20.00, "cache_read": 0.20,  "cache_write":  5.00, "cache_write_1h":  8.00},
     "claude-opus-5-5":           {"input":  4.00, "output": 20.00, "cache_read": 0.20,  "cache_write":  5.00, "cache_write_1h":  8.00},
     "claude-opus-5":            {"input":  5.00, "output": 25.00, "cache_read": 0.50,  "cache_write":  6.25, "cache_write_1h": 10.00},
     "claude-opus-4-9":           {"input":  5.00, "output": 25.00, "cache_read": 0.50,  "cache_write":  6.25, "cache_write_1h": 10.00},
@@ -104,6 +106,8 @@ _PRICING: dict[str, dict[str, float]] = {
     # reads cache at $0.10 (0.05x base input, as Opus 5.5). Needs its own key
     # BEFORE the bare-major `claude-sonnet-5`, else the prefix sweep bills its
     # cache reads (and `[1m]` / date forms) at Sonnet 5's $0.20 — a 2x over-count.
+    # Sonnet 5.6 (v1.97.0) bills exactly as Sonnet 5.5; same key-order requirement.
+    "claude-sonnet-5-6":         {"input":  2.00, "output": 10.00, "cache_read": 0.10,  "cache_write":  2.50, "cache_write_1h":  4.00},
     "claude-sonnet-5-5":         {"input":  2.00, "output": 10.00, "cache_read": 0.10,  "cache_write":  2.50, "cache_write_1h":  4.00},
     "claude-sonnet-5":         {"input":  2.00, "output": 10.00, "cache_read": 0.20,  "cache_write":  2.50, "cache_write_1h":  4.00},
     "claude-sonnet-4-9":         {"input":  3.00, "output": 15.00, "cache_read": 0.30,  "cache_write":  3.75, "cache_write_1h":  6.00},
@@ -385,6 +389,7 @@ _PRICING_PROMPT_TIERS: dict[str, dict] = {
 _FAST_MODE_MULTIPLIERS: dict[str, float] = {
     "claude-fable-5-2": 2.0,  # fast $16/$80  vs standard $8/$40
     "claude-mythos-5-2": 2.0, # fast $16/$80  vs standard $8/$40
+    "claude-opus-5-6": 2.0,   # fast $8/$40   vs standard $4/$20 (before opus-5: prefix)
     "claude-opus-5-5": 2.0,   # fast $8/$40   vs standard $4/$20 (before opus-5: prefix)
     "claude-opus-5":   2.0,   # fast $10/$50  vs standard $5/$25
     "claude-opus-4-8": 2.0,   # fast $10/$50  vs standard $5/$25
@@ -637,7 +642,7 @@ def _print_run_advisories() -> None:
         if _FAST_PREMIUM_DISABLED:
             print(
                 f"[note] {n} fast-mode turn{plural} detected; the fast-mode "
-                "premium (Opus 4.6/4.7 6×; Opus 4.8/5/5.5 and Fable/Mythos 5.2 2× "
+                "premium (Opus 4.6/4.7 6×; Opus 4.8/5/5.5/5.6 and Fable/Mythos 5.2 2× "
                 "standard rates) was SUPPRESSED "
                 "via --no-fast-premium, so cost is under-stated for those turns. "
                 "See references/pricing.md § Fast mode.",
@@ -646,7 +651,7 @@ def _print_run_advisories() -> None:
         else:
             print(
                 f"[note] {n} fast-mode turn{plural} detected; priced at the "
-                "fast-mode premium (Opus 4.6/4.7 6×; Opus 4.8/5/5.5 and Fable/Mythos 5.2 "
+                "fast-mode premium (Opus 4.6/4.7 6×; Opus 4.8/5/5.5/5.6 and Fable/Mythos 5.2 "
                 "2× standard rates). "
                 "Pass --no-fast-premium to reproduce pre-premium numbers. "
                 "See references/pricing.md § Fast mode.",

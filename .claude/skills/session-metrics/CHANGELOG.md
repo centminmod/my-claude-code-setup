@@ -3,6 +3,28 @@
 All notable changes to the session-metrics skill.
 Versions match the `plugin.json` / `marketplace.json` version field.
 
+## v1.97.0 — 2026-12-21
+
+### Recognise Claude Opus 5.6 and Sonnet 5.6 (minor)
+
+Both models resolved silently through the bare-major 5.0 keys. Opus 5.6 was
+billed at Opus 5 rates (25% over on input, output and cache writes, 2.5× on
+cache reads) and Sonnet 5.6 cache reads at 2× their real rate. Rates from the
+Anthropic pricing page, 2026-12-21 ($ per 1M):
+
+| Model | Input | Output | Cache read | 5m write | 1h write |
+|---|---|---|---|---|---|
+| `claude-opus-5-6`   | 4.00 | 20.00 | 0.20 | 5.00 | 8.00 |
+| `claude-sonnet-5-6` | 2.00 | 10.00 | 0.10 | 2.50 | 4.00 |
+
+- **`_PRICING`**: explicit keys before the bare-major keys, so `[1m]` and
+  date-suffixed forms resolve too.
+- **Fast mode**: `_FAST_MODE_MULTIPLIERS` gains `claude-opus-5-6: 2.0`
+  ($8 / $40). Sonnet 5.6 has no fast mode.
+- **audit-session-metrics**: input-rate rows for both models.
+- `references/pricing.md` gains price and effort rows. The 1M context window
+  already applied by prefix; tests now cover it.
+
 ## v1.96.0 — 2026-12-12
 
 ### Recognise the GPT-6.x point releases, including GPT-6.3 Astra (minor)

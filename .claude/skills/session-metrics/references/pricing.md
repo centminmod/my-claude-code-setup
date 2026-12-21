@@ -16,12 +16,13 @@ back to the 5-minute rate — preserves pre-v1.2.0 numbers for those
 files.
 
 **Cache read** (hits + refreshes) is **0.1× base input** regardless
-of TTL (exceptions: Fable / Mythos 5.1 and 5.2 0.025×, Opus 5.5 and Sonnet 5.5 0.05× — see below).
+of TTL (exceptions: Fable / Mythos 5.1 and 5.2 0.025×, Opus 5.5 / 5.6 and Sonnet 5.5 / 5.6 0.05× — see below).
 
 ## Current models
 
 | Model ID                    | Alias      | Input | Output | Cache read | 5m Cache write | 1h Cache write |
 |-----------------------------|------------|-------|--------|------------|----------------|----------------|
+| `claude-opus-5-6`           | opus-5-6   |  4.00 |  20.00 |       0.20 |           5.00 |           8.00 |
 | `claude-opus-5-5`           | opus-5-5   |  4.00 |  20.00 |       0.20 |           5.00 |           8.00 |
 | `claude-opus-5`             | opus-5     |  5.00 |  25.00 |       0.50 |           6.25 |          10.00 |
 | `claude-opus-4-8`           | opus-4-8   |  5.00 |  25.00 |       0.50 |           6.25 |          10.00 |
@@ -41,6 +42,7 @@ of TTL (exceptions: Fable / Mythos 5.1 and 5.2 0.025×, Opus 5.5 and Sonnet 5.5 
 | `claude-mythos-5-2`         | mythos-5-2 |  8.00 |  40.00 |       0.20 |          10.00 |          16.00 |
 | `claude-mythos-5-1`         | mythos-5-1 | 10.00 |  50.00 |       0.25 |          12.50 |          20.00 |
 | `claude-mythos-5`           | mythos-5   | 10.00 |  50.00 |       1.00 |          12.50 |          20.00 |
+| `claude-sonnet-5-6`         | sonnet-5-6 |  2.00 |  10.00 |       0.10 |           2.50 |           4.00 |
 | `claude-sonnet-5-5`         | sonnet-5-5 |  2.00 |  10.00 |       0.10 |           2.50 |           4.00 |
 | `claude-sonnet-5` †         | sonnet-5   |  2.00 |  10.00 |       0.20 |           2.50 |           4.00 |
 
@@ -93,6 +95,14 @@ of TTL (exceptions: Fable / Mythos 5.1 and 5.2 0.025×, Opus 5.5 and Sonnet 5.5 
 > ($16 / $80, 2×). Before v1.92.0 every Mythos id fell to the Sonnet default
 > ($3 / $15) with an unknown-model warning. `claude-mythos-preview` has no
 > published rate and still falls to the default.
+>
+> **Opus 5.6 and Sonnet 5.6** (`claude-opus-5-6`, `claude-sonnet-5-6`, v1.97.0)
+> cost the same as Opus 5.5 and Sonnet 5.5 (verified on the Anthropic pricing
+> page 2026-12-21). Each has its own key before the bare-major key, which would
+> otherwise bill Opus 5.6 at Opus 5's $5 / $25 and Sonnet 5.6 cache reads at
+> $0.20. Opus 5.6 fast mode is $8 / $40 (2×); Sonnet 5.6 has no fast mode.
+> Both run a 1M window at one rate; the `claude-opus-5` / `claude-sonnet-5`
+> entries in `_MODEL_CONTEXT_WINDOWS` cover them by prefix.
 >
 > **Opus 5.5** (`claude-opus-5-5`, v1.89.0) is **cheaper** than Opus 5:
 > $4 / $20, cache writes $5 (5m) / $8 (1h), and **cache reads $0.20** (0.05×
@@ -166,8 +176,10 @@ added 2026-09-25
 | `claude-mythos-5*`      | same as the Fable counterpart      | high        | same as the Fable counterpart                                  |
 | `claude-opus-5`         | low / medium / high / xhigh / max  | high        | high (xhigh for demanding coding/agentic; thinking can't be disabled at xhigh/max) |
 | `claude-opus-5-5`       | low / medium / high / xhigh / max  | **medium**  | set explicitly (thinking always on; `disabled` is rejected) |
+| `claude-opus-5-6`       | low / medium / high / xhigh / max  | **medium**  | start with medium (thinking always on; `disabled` is rejected) |
 | `claude-sonnet-4-6`+    | low / medium / high / max          | high        | medium                                    |
 | `claude-sonnet-5-5`     | low / medium / high / xhigh / max  | high (Claude Code: medium) | medium for agentic coding (levels recalibrated from Sonnet 5) |
+| `claude-sonnet-5-6`     | low / medium / high / xhigh / max  | **medium**  | start with medium; try high / xhigh before max (`disabled` is rejected) |
 | `claude-haiku-5-5`      | low / medium / high / xhigh / max  | **medium**  | set explicitly (`budget_tokens` rejected; `claude-haiku-4-5` has no effort) |
 
 Note: Opus 4.8's default is `high` on all surfaces including Claude
