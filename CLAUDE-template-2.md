@@ -59,6 +59,7 @@
 **Verification & safety:**
 - Before declaring done: re-check requirements, run tests and lint, state what changed and what you could not verify
 - Ask before destructive or hard-to-reverse actions: deleting files/branches, force pushes, hard resets, --no-verify
+- When asked to commit and push, use a branch and open a PR instead of pushing to the default branch, unless told otherwise. If before/after screenshots, diagrams or a short report would help reviewers, attach them with `gh pr-artifact publish <PR-URL> <report.md> [--attach <image>]`; if publishing fails, say so and move on. Never include secrets or private data
 - Edit existing files in place. Do not create new files unless required. Clean up scratch files
 
 **Efficiency & tools:**
