@@ -171,7 +171,7 @@ _PRICING: dict[str, dict[str, float]] = {
     "claude-mythos-5":           {"input": 10.00, "output": 50.00, "cache_read": 1.00,  "cache_write": 12.50, "cache_write_1h": 20.00},
     # --- Non-Anthropic models (OpenRouter rates, 2026-04-25 unless noted; cache
     #     columns 0 unless the entry bills caching: GLM + DeepSeek V4 families
-    #     and kimi-k3 / minimax-m4 bill cache reads, the GPT-5.6 / GPT-6 families bill reads
+    #     and kimi-k3 / minimax-m3+ bill cache reads, the GPT-5.6 / GPT-6 families bill reads
     #     AND writes — see their entries below) ---
     # GLM models — Z.ai / Zhipu AI. v1.93.1: every GLM entry re-snapshotted from
     # OpenRouter /api/v1/models (2026-11-23), incl. billed cache reads (no write
@@ -275,8 +275,10 @@ _PRICING: dict[str, dict[str, float]] = {
     "qwen/qwen3.7-plus":         {"input":  0.32,  "output":   1.28, "cache_read": 0.00, "cache_write": 0.00, "cache_write_1h": 0.00},
     # MiniMax M2.7
     "minimax/minimax-m2.7":      {"input":  0.30, "output":   1.20, "cache_read": 0.00, "cache_write": 0.00, "cache_write_1h": 0.00},
-    # MiniMax M3 (OpenRouter, 2026-06)
-    "minimax/minimax-m3":        {"input":  0.30, "output":   1.20, "cache_read": 0.00, "cache_write": 0.00, "cache_write_1h": 0.00},
+    # MiniMax M3.1-Flash (v1.98.0) — must precede minimax-m3 in the prefix scan
+    "minimax/minimax-m3.1-flash": {"input": 0.15, "output":   0.60, "cache_read": 0.015, "cache_write": 0.00, "cache_write_1h": 0.00},
+    # MiniMax M3 (OpenRouter, 2026-06; cache reads billed since v1.98.0)
+    "minimax/minimax-m3":        {"input":  0.30, "output":   1.20, "cache_read": 0.06, "cache_write": 0.00, "cache_write_1h": 0.00},
     # MiniMax M4 (v1.98.0; MiniMax rate card, 2026-12-22): bills cache reads, no
     # published write rate. Highspeed is 2x and must precede its base key.
     "minimax/minimax-m4-highspeed": {"input": 1.60, "output":  6.20, "cache_read": 0.10, "cache_write": 0.00, "cache_write_1h": 0.00},
@@ -489,6 +491,8 @@ _PRICING_PATTERNS: list[tuple[re.Pattern[str], dict[str, float]]] = [
     (re.compile(r"qwen3\.7(?!\d).*plus\b",           re.I), _PRICING["qwen/qwen3.7-plus"]),
     # MiniMax M2.7
     (re.compile(r"minimax[-_/.]m2\.7(?!\d)",         re.I), _PRICING["minimax/minimax-m2.7"]),
+    # MiniMax M3.1-Flash before M3, whose pattern also matches `m3.1`
+    (re.compile(r"minimax[-_/.]m3\.1(?!\d).*flash\b", re.I), _PRICING["minimax/minimax-m3.1-flash"]),
     # MiniMax M3 (integer version; (?!\d) blocks an `m30`+ glue-on)
     (re.compile(r"minimax[-_/.]m3(?!\d)",            re.I), _PRICING["minimax/minimax-m3"]),
     # MiniMax M4 — Highspeed first, or the base pattern bills it at half rate

@@ -466,6 +466,7 @@ keeps matching while `deepseekXv4Yflash` is correctly rejected. Suffix tokens
 | Model ID                     | Input | Output | Regex pattern      |
 |------------------------------|-------|--------|--------------------|
 | `minimax/minimax-m2.7`       |  0.30 |   1.20 | `minimax[-_/.]m2\.7(?!\d)` |
+| `minimax/minimax-m3.1-flash` |  0.15 |   0.60 | `minimax[-_/.]m3\.1(?!\d).*flash\b` |
 | `minimax/minimax-m3`         |  0.30 |   1.20 | `minimax[-_/.]m3(?!\d)` |
 | `minimax/minimax-m4-highspeed` | 1.60 |  6.20 | `minimax[-_/.]m4[-_/.]highspeed\b` |
 | `minimax/minimax-m4`         |  0.80 |   3.10 | `minimax[-_/.]m4(?!\d)` |
@@ -476,6 +477,12 @@ keeps matching while `deepseekXv4Yflash` is correctly rejected. Suffix tokens
 > (both) and [OpenRouter](https://openrouter.ai/api/v1/models/minimax/minimax-m4/endpoints)
 > (M4 only, same rates). MiniMax's US-hosted endpoint costs 1.5× and is not
 > modelled.
+>
+> **M3 and M3.1-Flash (v1.98.0, snapshot 2026-12-22)**: cache reads bill at
+> $0.06/M (M3, previously stored as 0) and $0.015/M (M3.1-Flash, previously
+> priced as M3). Not modelled: MiniMax's direct API doubles M3 rates above 512K
+> input tokens and adds 1.5× for its priority tier (OpenRouter is flat);
+> OpenRouter's MiniMax route halves M3.1-Flash from 15:00 to 01:00 UTC.
 
 ## Notes
 

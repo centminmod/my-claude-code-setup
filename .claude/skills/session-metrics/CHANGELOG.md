@@ -22,6 +22,13 @@ unknown-model warning. Rates from the MiniMax pricing page, 2026-12-22 ($ per
   US-hosted endpoint (1.5×) is not modelled.
 - `references/pricing.md` gains both rows; `tests/test_pricing.py` covers them.
 
+### Correct MiniMax M3 and M3.1-Flash rates
+
+- **M3** cache reads were priced at $0; they now bill at the published $0.06.
+  Existing M3 sessions will show a higher cost.
+- **M3.1-Flash** was silently priced as M3 ($0.30 / $1.20). It now has its own
+  key at $0.15 / $0.60, cache read $0.015.
+
 ## v1.97.0 — 2026-12-21
 
 ### Recognise Claude Opus 5.6 and Sonnet 5.6 (minor)
