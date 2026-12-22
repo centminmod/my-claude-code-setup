@@ -43,7 +43,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError  # accessed as sm.ZoneInfo 
 # on disk (~9 MB → ~19 MB per typical session); acceptable for a developer-tool
 # cache. Version bump invalidates every existing user blob exactly once.
 _SCRIPT_VERSION = "1.1.0"
-_SKILL_VERSION  = "1.97.0"  # embedded in every export; bump when plugin version bumps
+_SKILL_VERSION  = "1.98.0"  # embedded in every export; bump when plugin version bumps
 # C.6: the date the built-in `_PRICING` table was last verified against the
 # published rate card (mirrors the "Snapshot:" comment below). Embedded in
 # every report so a reader can see how fresh the cost math is and decide
@@ -171,7 +171,7 @@ _PRICING: dict[str, dict[str, float]] = {
     "claude-mythos-5":           {"input": 10.00, "output": 50.00, "cache_read": 1.00,  "cache_write": 12.50, "cache_write_1h": 20.00},
     # --- Non-Anthropic models (OpenRouter rates, 2026-04-25 unless noted; cache
     #     columns 0 unless the entry bills caching: GLM + DeepSeek V4 families
-    #     and kimi-k3 bill cache reads, the GPT-5.6 / GPT-6 families bill reads
+    #     and kimi-k3 / minimax-m4 bill cache reads, the GPT-5.6 / GPT-6 families bill reads
     #     AND writes — see their entries below) ---
     # GLM models — Z.ai / Zhipu AI. v1.93.1: every GLM entry re-snapshotted from
     # OpenRouter /api/v1/models (2026-11-23), incl. billed cache reads (no write
@@ -277,6 +277,10 @@ _PRICING: dict[str, dict[str, float]] = {
     "minimax/minimax-m2.7":      {"input":  0.30, "output":   1.20, "cache_read": 0.00, "cache_write": 0.00, "cache_write_1h": 0.00},
     # MiniMax M3 (OpenRouter, 2026-06)
     "minimax/minimax-m3":        {"input":  0.30, "output":   1.20, "cache_read": 0.00, "cache_write": 0.00, "cache_write_1h": 0.00},
+    # MiniMax M4 (v1.98.0; MiniMax rate card, 2026-12-22): bills cache reads, no
+    # published write rate. Highspeed is 2x and must precede its base key.
+    "minimax/minimax-m4-highspeed": {"input": 1.60, "output":  6.20, "cache_read": 0.10, "cache_write": 0.00, "cache_write_1h": 0.00},
+    "minimax/minimax-m4":        {"input":  0.80, "output":   3.10, "cache_read": 0.05, "cache_write": 0.00, "cache_write_1h": 0.00},
     # GLM-5-Turbo (Z.ai) — must precede glm-5 in prefix scan; regex guard also added below
     "z-ai/glm-5-turbo":          {"input":  1.20, "output":   4.00, "cache_read": 0.24, "cache_write": 0.00, "cache_write_1h": 0.00},
     # GLM-5V-Turbo (v1.94.0, OpenRouter 2026-11-23) — `glm-5v-turbo` is NOT
@@ -409,7 +413,7 @@ _WEB_SEARCH_REQUEST_USD = 0.01
 #
 # Boundary policy (v1.41.0):
 #   * Numeric-suffix families (gpt-5.5, qwen3.6/3.7, mimo-v2.5, kimi-k2.6/2.7,
-#     minimax-m2.7/m3) carry ``(?!\d)`` so a model with one extra trailing digit
+#     minimax-m2.7/m3/m4) carry ``(?!\d)`` so a model with one extra trailing digit
 #     (e.g. ``gpt-5.55``, ``qwen3.60``) falls through to default Sonnet rates
 #     instead of being mispriced as the shorter version.
 #   * Provider/model separators use the class ``[-_/.]`` rather than a bare
@@ -487,6 +491,9 @@ _PRICING_PATTERNS: list[tuple[re.Pattern[str], dict[str, float]]] = [
     (re.compile(r"minimax[-_/.]m2\.7(?!\d)",         re.I), _PRICING["minimax/minimax-m2.7"]),
     # MiniMax M3 (integer version; (?!\d) blocks an `m30`+ glue-on)
     (re.compile(r"minimax[-_/.]m3(?!\d)",            re.I), _PRICING["minimax/minimax-m3"]),
+    # MiniMax M4 — Highspeed first, or the base pattern bills it at half rate
+    (re.compile(r"minimax[-_/.]m4[-_/.]highspeed\b", re.I), _PRICING["minimax/minimax-m4-highspeed"]),
+    (re.compile(r"minimax[-_/.]m4(?!\d)",            re.I), _PRICING["minimax/minimax-m4"]),
     # GLM-4.7-Flash before the `glm-4.7` prefix entry (v1.94.0)
     (re.compile(r"glm-4\.7(?!\d).*flash\b",          re.I), _PRICING["z-ai/glm-4.7-flash"]),
     # GLM-4.5-Air (v1.95.0). `air\b` only: base glm-4.5 / glm-4.5v stay unkeyed.

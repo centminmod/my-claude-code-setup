@@ -261,7 +261,7 @@ sweep so families with shared prefixes (e.g. `glm-5` vs `glm-5-turbo`) resolve
 correctly regardless of dict insertion order.
 
 **Boundary policy (v1.41.0)**: numeric-suffix families (gpt-5.5, qwen3.6/3.7,
-mimo-v2.5, kimi-k2.6/2.7, minimax-m2.7/m3) carry `(?!\d)` so a model with one
+mimo-v2.5, kimi-k2.6/2.7, minimax-m2.7/m3/m4) carry `(?!\d)` so a model with one
 extra trailing digit (`gpt-5.55`, `qwen3.60-plus`) falls through to default
 Sonnet rates instead of being mispriced as the shorter version. Provider /
 model separators use the class `[-_/.]` (not bare `.`) so `deepseek.v4-flash`
@@ -467,6 +467,15 @@ keeps matching while `deepseekXv4Yflash` is correctly rejected. Suffix tokens
 |------------------------------|-------|--------|--------------------|
 | `minimax/minimax-m2.7`       |  0.30 |   1.20 | `minimax[-_/.]m2\.7(?!\d)` |
 | `minimax/minimax-m3`         |  0.30 |   1.20 | `minimax[-_/.]m3(?!\d)` |
+| `minimax/minimax-m4-highspeed` | 1.60 |  6.20 | `minimax[-_/.]m4[-_/.]highspeed\b` |
+| `minimax/minimax-m4`         |  0.80 |   3.10 | `minimax[-_/.]m4(?!\d)` |
+
+> **M4 (v1.98.0, snapshot 2026-12-22)**: cache reads bill at $0.05/M (M4) and
+> $0.10/M (M4-Highspeed); no cache-write rate is published, so those columns
+> are 0. Sources: [MiniMax pricing](https://platform.minimax.io/docs/pricing/overview)
+> (both) and [OpenRouter](https://openrouter.ai/api/v1/models/minimax/minimax-m4/endpoints)
+> (M4 only, same rates). MiniMax's US-hosted endpoint costs 1.5× and is not
+> modelled.
 
 ## Notes
 

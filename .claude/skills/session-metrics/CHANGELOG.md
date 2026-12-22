@@ -3,6 +3,25 @@
 All notable changes to the session-metrics skill.
 Versions match the `plugin.json` / `marketplace.json` version field.
 
+## v1.98.0 — 2026-12-22
+
+### Price MiniMax M4 and M4-Highspeed (minor)
+
+Both models fell to the Sonnet default ($3 / $15, cache read $0.30) with an
+unknown-model warning. Rates from the MiniMax pricing page, 2026-12-22 ($ per
+1M); OpenRouter lists M4 at the same rates:
+
+| Model | Input | Output | Cache read |
+|---|---|---|---|
+| `minimax/minimax-m4`           | 0.80 | 3.10 | 0.05 |
+| `minimax/minimax-m4-highspeed` | 1.60 | 6.20 | 0.10 |
+
+- Direct API names (`MiniMax-M4`), OpenRouter slugs, and date, `:tag` or
+  `[1m]` suffixes all resolve. Highspeed is matched before the base M4 pattern.
+- No cache-write rate is published, so writes are priced at 0. MiniMax's
+  US-hosted endpoint (1.5×) is not modelled.
+- `references/pricing.md` gains both rows; `tests/test_pricing.py` covers them.
+
 ## v1.97.0 — 2026-12-21
 
 ### Recognise Claude Opus 5.6 and Sonnet 5.6 (minor)
