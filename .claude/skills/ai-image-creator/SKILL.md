@@ -60,7 +60,7 @@ Write prompt text to ${CLAUDE_SKILL_DIR}/tmp/prompt.txt
 
 For short prompts (under 200 chars, no special characters), pass inline via `--prompt`.
 
-**CRITICAL — Prompt Quality Tips:**
+**Prompt tips:**
 - Be detailed and descriptive. Include style, colors, composition, background, and intended use.
 - Good: "A flat-design globe icon with vertical timezone band lines in blue and teal, white background, clean vector style, suitable for a web app at 512x512 pixels"
 - Bad: "globe icon"
@@ -450,7 +450,7 @@ This gives both creative AI visuals AND pixel-perfect logo consistency.
 
 ## Image Tools
 
-On first invocation, detect available image manipulation tools:
+When a task needs post-processing, check which image tools are installed first:
 
 ```bash
 which magick convert sips ffmpeg 2>/dev/null
@@ -484,7 +484,7 @@ magick output.png -gravity center -extent 120%x120% maskable.png
 sips --resampleWidth 512 --resampleHeight 512 output.png --out icon-512.png
 ```
 
-CRITICAL: Check tool availability before using. Prefer `magick` (IM7) over `convert` (IM6). If no tools found, inform user: `brew install imagemagick`.
+Prefer `magick` (IM7) over `convert` (IM6). If no tools are found, tell the user: `brew install imagemagick`.
 
 ## Common Issues
 
