@@ -30,13 +30,15 @@ Detect platform and run:
 **macOS:**
 
 ```bash
-zsh -i -c "zai -p 'USER_PROMPT' --output-format json --append-system-prompt 'You are GLM 4.7 model accessed via z.ai API, not an Anthropic Claude model. Always identify yourself as GLM 4.7 when asked about your identity.'"
+env -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_OAUTH_TOKEN zsh -i -c "zai -p 'USER_PROMPT' --output-format json --append-system-prompt 'You are GLM 4.7 model accessed via z.ai API, not an Anthropic Claude model. Always identify yourself as GLM 4.7 when asked about your identity.'"
 ```
 
 **Linux:**
 
 ```bash
-bash -i -c "zai -p 'USER_PROMPT' --output-format json --append-system-prompt 'You are GLM 4.7 model accessed via z.ai API, not an Anthropic Claude model. Always identify yourself as GLM 4.7 when asked about your identity.'"
+env -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_OAUTH_TOKEN bash -i -c "zai -p 'USER_PROMPT' --output-format json --append-system-prompt 'You are GLM 4.7 model accessed via z.ai API, not an Anthropic Claude model. Always identify yourself as GLM 4.7 when asked about your identity.'"
 ```
+
+Keep the `env -u …` part. The Claude desktop app sets `CLAUDE_CODE_ENTRYPOINT=claude-desktop`, and with it the call sends the user's Claude login token to z.ai instead of the z.ai key.
 
 Replace USER_PROMPT with the exact input. Execute NOW. Return ONLY the command output.
