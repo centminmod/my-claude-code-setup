@@ -593,6 +593,7 @@ Add this function to `~/.bashrc`, `~/.zshrc`, or `~/.bash_aliases`:
 ```bash
 # Z.AI + Claude Code launcher
 zai() {
+    unset CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_OAUTH_TOKEN  # stop the Claude desktop app sending your Claude login to Z.AI
     export ANTHROPIC_AUTH_TOKEN="your-zai-api-key"
     export ANTHROPIC_BASE_URL="https://api.z.ai/api/anthropic"
     export API_TIMEOUT_MS="3000000"
@@ -665,6 +666,7 @@ For macOS/Linux:
 
 ```bash
 zai() {
+    unset CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_OAUTH_TOKEN  # stop the Claude desktop app sending your Claude login to Z.AI
     export ANTHROPIC_AUTH_TOKEN="your-zai-api-key"
     export ANTHROPIC_BASE_URL="https://api.z.ai/api/anthropic"
     export API_TIMEOUT_MS="3000000"
@@ -733,6 +735,7 @@ zaix() {
     git worktree add "../$branch_name" -b "$branch_name" && \
     cd "../$branch_name" || return 1
 
+    unset CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_OAUTH_TOKEN  # stop the Claude desktop app sending your Claude login to Z.AI
     export ANTHROPIC_AUTH_TOKEN="your-zai-api-key"
     export ANTHROPIC_BASE_URL="https://api.z.ai/api/anthropic"
     export API_TIMEOUT_MS="3000000"
