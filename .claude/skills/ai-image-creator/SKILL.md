@@ -1,10 +1,10 @@
 ---
 name: ai-image-creator
-description: Generate, edit-from-reference, or analyze images with AI via OpenRouter (Gemini, GPT Image, Seedream, Qwen, MAI, Grok, FLUX.2, Recraft, Muse, Riverflow; Cloudflare AI Gateway BYOK). Also analyze a video (--analyze-video, read-only — no video generated) into a text description for video prompts. Use when the user asks to generate an image, create a PNG, make an icon, make it transparent, edit with a reference, design a logo/banner, describe/analyze/explain an image ("what's in this image"), or describe/analyze a video ("what happens in this video").
+description: Generate, edit-from-reference, or analyze images with AI via OpenRouter (Gemini, GPT Image, Seedream, Qwen, MAI, Grok, FLUX, Recraft, Muse, Riverflow; Cloudflare AI Gateway BYOK). Also analyze a video (--analyze-video, read-only — no video generated) into a text description for video prompts. Use when the user asks to generate an image, create a PNG, make an icon, make it transparent, edit with a reference, design a logo/banner, describe/analyze/explain an image ("what's in this image"), or describe/analyze a video ("what happens in this video").
 allowed-tools: Bash, Read, Write
 compatibility: Requires uv (Python runner) and network access. Environment variables for CF AI Gateway or direct API keys must be configured in shell profile (~/.zshrc on macOS, ~/.bashrc on Linux, or System Environment Variables on Windows).
 metadata:
-  tags: image-generation, ai, openrouter, cloudflare, gemini, flux2, riverflow, seedream, gpt54, gpt-image, qwen, mai, grok, recraft, muse
+  tags: image-generation, ai, openrouter, cloudflare, gemini, flux2, flux3, riverflow, seedream, gpt54, gpt-image, qwen, mai, grok, recraft, muse
 ---
 
 # AI Image Creator
@@ -19,25 +19,30 @@ When the user mentions a model keyword in their image request, use the correspon
 |---------|-------|--------------------|-------------------------------------------|
 | `gemini` | [Google Gemini 3.1 Flash](https://openrouter.ai/google/gemini-3.1-flash-image) | "gemini", "nano banana 2" | Previous default; still marginally closer on the Opus benchmark; up to 4K ($0.067 · 12s at 1K) |
 | `gemini-lite` | [Google Gemini 3.1 Flash Lite](https://openrouter.ai/google/gemini-3.1-flash-lite-image) | "gemini lite", "nano banana lite", "fast draft" | Fast cheap iteration; **1K only** ($0.034 · 5s) |
-| `nano-banana-2.1` | [Google Nano Banana 2.1](https://openrouter.ai/google/gemini-nano-banana-2.1) (default) | "nano banana 2.1", "nb 2.1", "generate an image" (no model specified) | Versatile default, Flash-tier successor to `gemini`: refs, `--analyze`, up to 4K; near-identical fidelity for ~44% less ($0.038 · 12s at 1K) |
+| `nano-banana-2.1` | [Google Nano Banana 2.1](https://openrouter.ai/google/gemini-nano-banana-2.1) | "nano banana 2.1", "nb 2.1" | Previous default, Flash-tier successor to `gemini`: refs, `--analyze`, up to 4K ($0.038 · 12s at 1K; $0.058 · 25s at 2K) |
+| `nano-banana-3` | [Google Nano Banana 3](https://openrouter.ai/google/gemini-nano-banana-3) (default) | "nano banana 3", "nb3", "generate an image" (no model specified) | Versatile default, successor to `nano-banana-2.1` at the same list price: refs, `--analyze`, up to 4K, 128K context; best Nano Banana fidelity on multi-robot cast-sheet scenes; its own default style differs from `gemini`/2.1 (lighter lines, slimmer chibi), so pass a ref for house-style character work ($0.038 · 13s at 1K; $0.061 · 29s at 2K) |
 | `geminipro` | [Google Gemini 3 Pro](https://openrouter.ai/google/gemini-3-pro-image) | "geminipro", "gemini pro", "use gemini pro" | Highest-quality Gemini (~$0.17 at 2K) |
-| `riverflow` | [Sourceful Riverflow v2 Pro](https://openrouter.ai/sourceful/riverflow-v2-pro) | "riverflow", "use riverflow" | Artistic/illustration ($0.15) |
+| `riverflow` | [Sourceful Riverflow v2.7 Pro](https://openrouter.ai/sourceful/riverflow-v2.7-pro) | "riverflow", "use riverflow" | Artistic/illustration; plans before rendering, 1K/2K/4K, 10 refs, native `-t`; dearest and slowest, billed well above its list price ($0.265 · 164s at 2K with 2 refs; list $0.13 / $0.15 / $0.17 at 1K / 2K / 4K) |
 | `flux2` | [FLUX.2 Max](https://openrouter.ai/black-forest-labs/flux.2-max) | "flux2", "flux", "use flux" | Illustration, clean lines (~$0.07/MP) |
+| `flux3.1` | [FLUX 3.1 Image](https://openrouter.ai/black-forest-labs/flux-3-1-image) | "flux 3", "flux 3.1" | Typography, fine detail, multi-reference consistency; 10 refs at no extra cost, 1K to 4K; adds gibberish signs to busy backgrounds ($0.045 · 18s at 2K; list $0.0225 at 1K, $0.21 at 4K; `--quality low`: $0.011 / $0.03 / $0.083) |
 | `seedream` | [ByteDance Seedream 5.0 Lite](https://openrouter.ai/bytedance-seed/seedream-5-0-lite) | "seedream", "use seedream" | **2K/4K only**, web-connected knowledge, 14 refs ($0.035 · 40s at 2K) |
+| `seedream-5.5` | [ByteDance Seedream 5.5](https://openrouter.ai/bytedance-seed/seedream-5-5) | "seedream 5.5" | 1K/1.5K/2K, 10 refs, native `-t`; soft, muted look ($0.036 · 43s at 2K 16:9 with 2 refs). Billed by pixels: list $0.02 up to ~2.6 MP, which includes 2K at 16:9, and $0.035 above, plus $0.008 per ref |
 | `gpt5.4` | [OpenAI GPT-5.4 Image 2](https://openrouter.ai/openai/gpt-5.4-image-2) | "gpt5.4", "gpt-5.4 image", "use gpt5.4" | Multimodal GPT; also `--analyze` (token-billed) |
 | `gpt-sunburst` | [OpenAI GPT Image 2.5 Sunburst](https://openrouter.ai/openai/gpt-image-2.5-sunburst) | "gpt image", "gpt image 2.5", "sunburst" | Precision editing, 16 refs, `--quality` up to `max`, native `-t` ($0.015 · 26s at default quality; token-billed, rises with `--quality`) |
 | `gpt-flare` | [OpenAI GPT Image 2.5 Flare](https://openrouter.ai/openai/gpt-image-2.5-flare) | "gpt flare", "fast gpt image" | Same features as Sunburst, speed tier ($0.015 · 19s at default quality) |
+| `gpt-sunburst-2.6` | [OpenAI GPT Image 2.6 Sunburst](https://openrouter.ai/openai/gpt-image-2.6-sunburst) | "gpt image 2.6", "sunburst 2.6" | Dense, text-heavy layouts and edits that stay consistent; liveliest poses; same options as `gpt-sunburst` ($0.162 · 86s at default quality with 2 refs). **The default `auto` quality gets expensive on complex prompts**; pass `--quality medium` (est. $0.046, ~3x 2.5) or `low` (est. $0.027) to cap it |
+| `gpt-flare-2.6` | [OpenAI GPT Image 2.6 Flare](https://openrouter.ai/openai/gpt-image-2.6-flare) | "gpt flare 2.6", "flare 2.6" | Speed tier of 2.6, over 4x faster than `gpt-sunburst-2.6` at a similar cost; same `auto` quality warning ($0.140 · 19s at default quality with 2 refs) |
 | `mai` | [Microsoft MAI-Image-2.6](https://openrouter.ai/microsoft/mai-image-2.6) | "mai", "microsoft image" | Multi-reference compositing of people/products/styles, 5 refs ($0.041 · 25s) |
-| `mai-flash` | [Microsoft MAI-Image-2.6 Flash](https://openrouter.ai/microsoft/mai-image-2.6-flash) | "mai flash" | Faster MAI, same 5-ref editing ($0.020 · 15s) |
+| `mai-flash` | [Microsoft MAI-Image-2.7 Flash](https://openrouter.ai/microsoft/mai-image-2.7-flash) | "mai flash" | Faster MAI, same 5-ref editing, native `-t`; avoid for crowded scenes, it dropped 2 of 10 characters and garbled small text ($0.022 · 24s with 2 refs; est. $0.011 without) |
 | `grok` | [xAI Grok Imagine Image 2.0](https://openrouter.ai/x-ai/grok-imagine-image-2.0) | "grok", "grok imagine" | 1K/2K, `--quality low\|medium`, 3 refs ($0.060 · 66s — billed above its $0.04 list price; +$0.01/ref) |
 | `qwen` | [Qwen Image 3](https://openrouter.ai/qwen/qwen-image-3) | "qwen", "qwen image" | Small legible text (posters, UI, infographics), 1K/2K, 4 refs ($0.030 · 63s) |
 | `qwen-pro` | [Qwen Image 3 Pro](https://openrouter.ai/qwen/qwen-image-3-pro) | "qwen pro" | Qwen Image 3 with richer world knowledge ($0.040 · 57s) |
-| `muse` | [Meta Muse Image](https://openrouter.ai/meta/muse-image) | "muse", "meta image" | Complex multi-part prompts; reasons first, may search the web; prompt only ($0.010 · 18s, 1600px) |
+| `muse` | [Meta Muse Image 2](https://openrouter.ai/meta/muse-image-2) | "muse", "meta image" | Best value: cheapest 2K/4K, and matched `nano-banana-3` on a 10-robot reference scene; 10 refs ($0.010 · 21s at 2K; same list price from 512 to 4K) |
 | `recraft-flash` | [Recraft V4.1 Flash](https://openrouter.ai/recraft/recraft-v4.1-flash) | "recraft", "cheapest", "quick draft" | Cheapest/fastest ~1K drafts; no `-r` ($0.007 · 5s) |
 
-Models from `seedream` down to `recraft-flash` (except `gpt5.4`) use the OpenRouter **Images API** (`/v1/images`). Each accepts only the `-a`/`-s`/`--quality`/`-r` options it supports, and the script rejects anything else before calling the API. Run `--list-models` to see each model's limits.
+`riverflow` and the models from `flux3.1` down to `recraft-flash` (except `gpt5.4`) use the OpenRouter **Images API** (`/v1/images`). Each accepts only the `-a`/`-s`/`--quality`/`-r` options it supports, and the script rejects anything else before calling the API. Run `--list-models` to see each model's limits.
 
-**Cost and time** are real OpenRouter charges and end-to-end times (through the Cloudflare gateway) at default settings. They come from the Claude Opus robot benchmark, one sample per model on 2026-09-28 (`nano-banana-2.1` on 2026-10-07). `geminipro`, `riverflow`, `flux2` and `gpt5.4` were not benchmarked; their figures are list prices or earlier cost-log values. For per-model output format, resolution and quality notes, read `references/model-benchmarks.md`. Re-run the benchmark with the `ai-image-test-run` skill.
+**Cost and time** are real OpenRouter charges and end-to-end times (through the Cloudflare gateway) at default settings. They come from the Claude Opus robot benchmark, one sample per model on 2026-09-28 (`nano-banana-2.1` on 2026-10-07, `nano-banana-3` on 2026-12-09). The 2K figures for `nano-banana-2.1` and `nano-banana-3` are averages of two 16:9 robot-family lineups run on 2026-12-09. `geminipro`, `flux2` and `gpt5.4` were not benchmarked; their figures are list prices or earlier cost-log values. `riverflow`, `flux3.1`, `seedream-5.5`, `gpt-sunburst-2.6`, `gpt-flare-2.6`, `mai-flash` and `muse` were measured on 2026-12-23 on a harder scene instead (ten robots, 16:9, two reference images), so don't compare their figures directly with the others; on that scene `nano-banana-3` cost $0.065 and took 15s. Figures marked "list" or "est." are unmeasured. For per-model output format, resolution and quality notes, read `references/model-benchmarks.md`. Re-run the benchmark with the `ai-image-test-run` skill.
 
 ## Instructions
 
@@ -169,21 +174,21 @@ If the user needs resizing, format conversion, or other manipulation, first dete
 
 | Argument | Short | Required | Default | Description |
 |----------|-------|----------|---------|-------------|
-| `--output` | `-o` | Yes | -- | Output file path (parent dirs auto-created). Saved in the format its extension names (`.png`, `.jpg`, `.webp`; anything else means PNG). Models that return another format (Gemini Flash Lite, Grok and Seedream send JPEG; Muse and Recraft send WebP; Nano Banana 2.1 also sends a non-PNG format) are converted with ImageMagick, or saved unconverted with a warning if it's missing. The result JSON's `format` field reports what was written |
+| `--output` | `-o` | Yes | -- | Output file path (parent dirs auto-created). Saved in the format its extension names (`.png`, `.jpg`, `.webp`; anything else means PNG). Models that return another format (Gemini Flash Lite, Grok, FLUX 3.1 and Seedream 5.0 Lite send JPEG; Muse, Riverflow and Recraft send WebP; Nano Banana 2.1 also sends a non-PNG format, and Nano Banana 3 sends JPEG) are converted with ImageMagick, or saved unconverted with a warning if it's missing. The result JSON's `format` field reports what was written |
 | `--prompt` | `-p` | No | -- | Inline prompt text |
 | `--prompt-file` | -- | No | `../tmp/prompt.txt` | Path to prompt file |
 | `--provider` | -- | No | `openrouter` | `openrouter` or `google` |
 | `--aspect-ratio` | `-a` | No | model default | OpenRouter only: `1:1`, `16:9`, `9:16`, `3:2`, `2:3`, `4:3`, `3:4`, `4:5`, `5:4`, `21:9` |
-| `--image-size` | `-s` | No | model default | OpenRouter only: `1K`, `2K`, `4K`. Images-API models accept only their listed sizes (`seedream` 2K/4K; `grok`/`qwen`/`qwen-pro` 1K/2K; the rest none). `gemini-lite` is 1K only. `0.5K` is accepted **only** on the Gemini 3.1 Flash preview build (`-m google/gemini-3.1-flash-image-preview-20260226`); every selectable keyword rejects it |
-| `--model` | `-m` | No | `nano-banana-2.1` | Model keyword (see **Model Selection** or `--list-models`) or full model ID |
+| `--image-size` | `-s` | No | model default | OpenRouter only: `1K`, `2K`, `4K`. Images-API models accept only their listed sizes (`muse` 512, 768, 1K, 1.5K, 2K, 2.5K, 3.5K, 4K; `flux3.1` the same from 1K up; `riverflow` 1K/2K/4K; `seedream` 2K/4K; `seedream-5.5` 1K/1.5K/2K; `grok`/`qwen`/`qwen-pro` 1K/2K; the rest none). `gemini-lite` is 1K only. `0.5K` is accepted **only** on the Gemini 3.1 Flash preview build (`-m google/gemini-3.1-flash-image-preview-20260226`); every selectable keyword rejects it |
+| `--model` | `-m` | No | `nano-banana-3` | Model keyword (see **Model Selection** or `--list-models`) or full model ID |
 | `--ref` | `-r` | No | -- | Reference image file (repeatable). For editing/style transfer. See **Reference Images** for supported models and per-model limits |
-| `--quality` | -- | No | model default | Images-API models only: `gpt-sunburst`/`gpt-flare` take `auto`, `low`, `medium`, `high`, `xhigh`, `max`; `grok` takes `low`, `medium` |
-| `--analyze` | -- | No | -- | Analyze/describe a reference image (text-only output, no image generated). Requires `-r`. Multimodal chat models only (gemini, gemini-lite, nano-banana-2.1, geminipro, gpt5.4) |
+| `--quality` | -- | No | model default | Images-API models only: `gpt-sunburst`/`gpt-flare` and their `-2.6` versions take `auto`, `low`, `medium`, `high`, `xhigh`, `max`; `flux3.1` takes `low`, `high` (default `high`); `grok` takes `low`, `medium` |
+| `--analyze` | -- | No | -- | Analyze/describe a reference image (text-only output, no image generated). Requires `-r`. Multimodal chat models only (gemini, gemini-lite, nano-banana-2.1, nano-banana-3, geminipro, gpt5.4) |
 | `--analyze-video` | -- | No | -- | Analyze/describe a video. Pass the video via `-r` (local file or URL). OpenRouter only. Choose a model/preset with `-m` (default `gemini3.5-flash`). Returns **structured JSON** by default |
 | `--prose` | -- | No | -- | (`--analyze-video` only) Return free-text prose instead of the default structured JSON |
 | `--contact-sheet` | -- | No | -- | (`--analyze-video`, local file only) Extract evenly-spaced keyframes with ffmpeg and save a labeled contact-sheet image to `PATH` — a human ground-truth reference. Skipped for URL sources / if ffmpeg is missing |
 | `--verify` | -- | No | -- | (`--analyze-video`, local file only) Second pass that checks the analysis against extracted frames (no video re-sent) and classifies each claim `supported`/`contradicted`/`not_visible`. Adds a `verification` object. Costs one extra model call |
-| `--transparent` | `-t` | No | -- | Generate with transparent background. Native on `gpt-sunburst`/`gpt-flare` (no extra tools); every other model requires ffmpeg + imagemagick |
+| `--transparent` | `-t` | No | -- | Generate with transparent background. Native on some models (no extra tools, see **Transparent Mode**); every other model requires ffmpeg + imagemagick |
 | `--costs` | -- | No | -- | Display generation/cost history for this project and exit |
 | `--list-models` | -- | No | -- | List available model keywords and exit |
 
@@ -211,7 +216,7 @@ Generates images with transparent backgrounds using a 3-step pipeline:
 
 **Requirements:** `brew install ffmpeg imagemagick`
 
-**Native transparency:** With `-m gpt-sunburst` or `-m gpt-flare`, `-t` sends `background: transparent` to the Images API instead. The model renders the alpha channel directly: there is no green-screen prompt, no chroma key and no ffmpeg/imagemagick requirement. Output must still be PNG or WebP.
+**Native transparency:** With `gpt-sunburst`, `gpt-flare`, `gpt-sunburst-2.6`, `gpt-flare-2.6`, `mai-flash`, `seedream-5.5` or `riverflow`, `-t` sends `background: transparent` to the Images API instead. The model renders the alpha channel directly: there is no green-screen prompt, no chroma key and no ffmpeg/imagemagick requirement. Output must still be PNG or WebP.
 
 **Use cases:** Game sprites, icons, logos, mascots, marketing assets with transparency.
 
@@ -226,13 +231,16 @@ Send existing images alongside text prompts for editing, style transfer, or guid
 
 | Models | Max `-r` |
 |--------|----------|
-| `gemini`, `gemini-lite`, `nano-banana-2.1`, `geminipro`, `gpt5.4` (chat) | no script limit |
-| `gpt-sunburst`, `gpt-flare` | 16 |
+| `gemini`, `gemini-lite`, `nano-banana-2.1`, `nano-banana-3`, `geminipro`, `gpt5.4` (chat) | no script limit |
+| `gpt-sunburst`, `gpt-flare`, `gpt-sunburst-2.6`, `gpt-flare-2.6` | 16 |
 | `seedream` | 14 |
+| `riverflow`, `flux3.1`, `seedream-5.5`, `muse` | 10 |
 | `mai`, `mai-flash` | 5 |
 | `qwen`, `qwen-pro` | 4 |
 | `grok` | 3 |
-| `riverflow`, `flux2`, `muse`, `recraft-flash` | not supported (errors) |
+| `flux2`, `recraft-flash` | not supported (errors) |
+
+`riverflow` rejects requests over 4.5 MB, and references are sent as base64 (a third larger), so keep them under about 3 MB in total. `flux3.1` needs references of at least 256px per side.
 
 ```bash
 # Edit an existing image
@@ -248,7 +256,7 @@ Supported formats: PNG, JPEG, WebP, GIF.
 
 ## Image Analysis (`--analyze`)
 
-Describe, analyze, or explain existing images using multimodal AI vision. Returns text-only output (no image generated). **Multimodal chat models only** (gemini, gemini-lite, nano-banana-2.1, geminipro, gpt5.4). Images-API models output images only and are rejected.
+Describe, analyze, or explain existing images using multimodal AI vision. Returns text-only output (no image generated). **Multimodal chat models only** (gemini, gemini-lite, nano-banana-2.1, nano-banana-3, geminipro, gpt5.4). Images-API models output images only and are rejected.
 
 No `-o` output path needed. No prompt enhancement needed. The script outputs JSON to stdout with the model's analysis in the `analysis` field.
 

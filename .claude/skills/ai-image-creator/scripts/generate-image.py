@@ -4,19 +4,23 @@
 Supports multiple image generation models via keyword shortcuts:
     gemini        — Google Gemini 3.1 Flash (multimodal)
     gemini-lite   — Google Gemini 3.1 Flash Lite (multimodal, fast, 1K only)
-    nano-banana-2.1 — Google Nano Banana 2.1 (default, multimodal, Flash-tier successor to gemini)
+    nano-banana-2.1 — Google Nano Banana 2.1 (multimodal, Flash-tier successor to gemini)
+    nano-banana-3 — Google Nano Banana 3 (default, multimodal, successor to Nano Banana 2.1)
     geminipro     — Google Gemini 3 Pro (multimodal, highest quality)
-    riverflow     — Sourceful Riverflow v2 Pro (image-only)
     flux2         — Black Forest Labs FLUX.2 Max (image-only)
     gpt5.4        — OpenAI GPT-5.4 Image 2 (multimodal, 272K context)
   Via the OpenRouter Images API (/v1/images):
+    riverflow     — Sourceful Riverflow v2.7 Pro (10 refs, native transparency)
+    flux3.1       — Black Forest Labs FLUX 3.1 Image (10 refs, 1K-4K)
     seedream      — ByteDance Seedream 5.0 Lite (2K/4K)
+    seedream-5.5  — ByteDance Seedream 5.5 (1K-2K, native transparency)
     gpt-sunburst  — OpenAI GPT Image 2.5 Sunburst (precision, native transparency)
     gpt-flare     — OpenAI GPT Image 2.5 Flare (speed, native transparency)
-    mai / mai-flash — Microsoft MAI-Image-2.6 / 2.6 Flash (multi-reference editing)
+    gpt-sunburst-2.6 / gpt-flare-2.6 — OpenAI GPT Image 2.6 (~3x the 2.5 cost by default)
+    mai / mai-flash — Microsoft MAI-Image-2.6 / 2.7 Flash (multi-reference editing)
     grok          — xAI Grok Imagine Image 2.0
     qwen / qwen-pro — Qwen Image 3 / 3 Pro (small-text rendering)
-    muse          — Meta Muse Image (reasons before rendering)
+    muse          — Meta Muse Image 2 (10 refs, up to 4K at a flat $0.01)
     recraft-flash — Recraft V4.1 Flash (cheapest, fastest drafts)
 
 Routes through Cloudflare AI Gateway BYOK when configured, with automatic
@@ -56,8 +60,8 @@ from typing import Any  # noqa: F401 — used in type hints below
 
 # Default models per provider
 DEFAULT_MODELS = {
-    "openrouter": "google/gemini-nano-banana-2.1",
-    "google": "gemini-nano-banana-2.1",
+    "openrouter": "google/gemini-nano-banana-3",
+    "google": "gemini-nano-banana-3",
 }
 
 # Model registry — maps keyword shortcuts to model metadata.
@@ -68,7 +72,9 @@ DEFAULT_MODELS = {
 # GET /api/v1/images/models (value lists, or the max for input_references) and
 # gate -a/-s/--quality/-t/-r at the CLI boundary. Prices are the real OpenRouter
 # cost at default settings, measured on the Opus robot benchmark (2026-09-28) —
-# see references/model-benchmarks.md for time, output format and notes.
+# see references/model-benchmarks.md for time, output format and notes. Prices
+# "with 2 refs" come from the 2026-12-23 ten-robot scene; "list" and "est."
+# prices are not measured.
 MODEL_REGISTRY: dict[str, dict[str, Any]] = {
     "gemini": {
         "id": "google/gemini-3.1-flash-image",
@@ -83,7 +89,12 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
     "nano-banana-2.1": {
         "id": "google/gemini-nano-banana-2.1",
         "modalities": ["image", "text"],
-        "description": "Google Nano Banana 2.1 — multimodal (text+image), default, Flash-tier successor to Nano Banana 2, 1K/2K/4K; ~$0.038/image at 1K (~44% less than gemini)",
+        "description": "Google Nano Banana 2.1 — multimodal (text+image), previous default, Flash-tier successor to Nano Banana 2, 1K/2K/4K; ~$0.038/image at 1K (~44% less than gemini)",
+    },
+    "nano-banana-3": {
+        "id": "google/gemini-nano-banana-3",
+        "modalities": ["image", "text"],
+        "description": "Google Nano Banana 3 — multimodal (text+image), default, successor to Nano Banana 2.1 at the same list price, 1K/2K/4K, 128K context; ~$0.038/image at 1K, ~$0.061 at 2K",
     },
     "geminipro": {
         "id": "google/gemini-3-pro-image",
@@ -91,14 +102,34 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
         "description": "Google Gemini 3 Pro — multimodal (text+image), highest quality",
     },
     "riverflow": {
-        "id": "sourceful/riverflow-v2-pro",
+        "id": "sourceful/riverflow-v2.7-pro",
         "modalities": ["image"],
-        "description": "Sourceful Riverflow v2 Pro — image-only, high quality",
+        "api": "images",
+        "caps": {
+            "aspect_ratio": True,
+            "resolution": ["1K", "2K", "4K"],
+            "output_format": ["png", "jpeg", "webp"],
+            "background": ["auto", "transparent", "opaque"],
+            "input_references": 10,
+        },
+        "description": "Sourceful Riverflow v2.7 Pro — reasoning-planned generation and editing, native transparency; ~$0.265/image at 2K with 2 refs (list $0.15; final cost varies per job), slow (~164s); requests over 4.5 MB are rejected",
     },
     "flux2": {
         "id": "black-forest-labs/flux.2-max",
         "modalities": ["image"],
         "description": "Black Forest Labs FLUX.2 Max — image-only, high quality",
+    },
+    "flux3.1": {
+        "id": "black-forest-labs/flux-3-1-image",
+        "modalities": ["image"],
+        "api": "images",
+        "caps": {
+            "aspect_ratio": True,
+            "resolution": ["1K", "1.5K", "2K", "2.5K", "3.5K", "4K"],
+            "quality": ["low", "high"],
+            "input_references": 10,
+        },
+        "description": "Black Forest Labs FLUX 3.1 Image — generation and multi-reference editing, refs included in the price; ~$0.045/image at 2K, list $0.0225 at 1K, $0.21 at 4K (--quality low: $0.011 / $0.03 / $0.083)",
     },
     "seedream": {
         "id": "bytedance-seed/seedream-5-0-lite",
@@ -106,6 +137,19 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
         "api": "images",
         "caps": {"aspect_ratio": True, "resolution": ["2K", "4K"], "input_references": 14},
         "description": "ByteDance Seedream 5.0 Lite — $0.035/image, 2K/4K, web-connected retrieval",
+    },
+    "seedream-5.5": {
+        "id": "bytedance-seed/seedream-5-5",
+        "modalities": ["image"],
+        "api": "images",
+        "caps": {
+            "aspect_ratio": True,
+            "resolution": ["1K", "1.5K", "2K"],
+            "output_format": ["png", "jpeg"],
+            "background": ["auto", "transparent", "opaque"],
+            "input_references": 10,
+        },
+        "description": "ByteDance Seedream 5.5 — generation and editing, native transparency; ~$0.036/image at 2K 16:9 with 2 refs; list $0.02 up to ~2.6 MP, $0.035 above, +$0.008/ref",
     },
     "gpt5.4": {
         "id": "openai/gpt-5.4-image-2",
@@ -136,6 +180,32 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
         },
         "description": "OpenAI GPT Image 2.5 Flare — speed tier, high-volume/prototyping, native transparency; ~$0.015/image at default quality (token-billed)",
     },
+    "gpt-sunburst-2.6": {
+        "id": "openai/gpt-image-2.6-sunburst",
+        "modalities": ["image"],
+        "api": "images",
+        "caps": {
+            "aspect_ratio": True,
+            "quality": ["auto", "low", "medium", "high", "xhigh", "max"],
+            "output_format": ["png", "jpeg", "webp", "gif"],
+            "background": ["auto", "transparent", "opaque"],
+            "input_references": 16,
+        },
+        "description": "OpenAI GPT Image 2.6 Sunburst — detail tier for dense, text-heavy layouts and consistent edits, native transparency; ~$0.162/image with 2 refs at the default auto quality; est. $0.046 at --quality medium, $0.027 at low",
+    },
+    "gpt-flare-2.6": {
+        "id": "openai/gpt-image-2.6-flare",
+        "modalities": ["image"],
+        "api": "images",
+        "caps": {
+            "aspect_ratio": True,
+            "quality": ["auto", "low", "medium", "high", "xhigh", "max"],
+            "output_format": ["png", "jpeg", "webp", "gif"],
+            "background": ["auto", "transparent", "opaque"],
+            "input_references": 16,
+        },
+        "description": "OpenAI GPT Image 2.6 Flare — speed tier, native transparency; ~$0.140/image with 2 refs at the default auto quality; est. $0.046 at --quality medium, $0.027 at low",
+    },
     "mai": {
         "id": "microsoft/mai-image-2.6",
         "modalities": ["image"],
@@ -144,11 +214,15 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
         "description": "Microsoft MAI-Image-2.6 — precision tier, multi-reference editing (people/products/styles); ~$0.041/image",
     },
     "mai-flash": {
-        "id": "microsoft/mai-image-2.6-flash",
+        "id": "microsoft/mai-image-2.7-flash",
         "modalities": ["image"],
         "api": "images",
-        "caps": {"aspect_ratio": True, "input_references": 5},
-        "description": "Microsoft MAI-Image-2.6 Flash — lower-latency MAI tier, same 5-ref editing; ~$0.020/image",
+        "caps": {
+            "aspect_ratio": True,
+            "background": ["opaque", "transparent"],
+            "input_references": 5,
+        },
+        "description": "Microsoft MAI-Image-2.7 Flash — lower-latency MAI tier, same 5-ref editing, native transparency; ~$0.022/image with 2 refs, est. $0.011 without (token-billed); loses characters in crowded scenes",
     },
     "grok": {
         "id": "x-ai/grok-imagine-image-2.0",
@@ -177,11 +251,15 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
         "description": "Qwen Image 3 Pro — $0.04/image, Qwen Image 3 with richer world knowledge",
     },
     "muse": {
-        "id": "meta/muse-image",
+        "id": "meta/muse-image-2",
         "modalities": ["image"],
         "api": "images",
-        "caps": {},
-        "description": "Meta Muse Image — $0.01/image, reasons before rendering + web search; prompt only (no -a/-s/-r)",
+        "caps": {
+            "aspect_ratio": True,
+            "resolution": ["512", "768", "1K", "1.5K", "2K", "2.5K", "3.5K", "4K"],
+            "input_references": 10,
+        },
+        "description": "Meta Muse Image 2 — generation and editing that keeps subjects and style consistent across a series; $0.01/image at 2K, same list price at every size up to 4K",
     },
     "recraft-flash": {
         "id": "recraft/recraft-v4.1-flash",
@@ -497,9 +575,9 @@ def resolve_model(model_arg: str | None, provider: str) -> tuple[str, list[str]]
     """Resolve a model keyword or full ID to (model_id, modalities).
 
     Supports three modes:
-    1. No --model flag: returns the default model for the provider (nano-banana-2.1).
+    1. No --model flag: returns the default model for the provider (nano-banana-3).
     2. Keyword match (e.g. 'riverflow'): looks up MODEL_REGISTRY.
-    3. Full model ID (e.g. 'sourceful/riverflow-v2-pro'): reverse-lookups
+    3. Full model ID (e.g. 'sourceful/riverflow-v2.7-pro'): reverse-lookups
        registry for modalities, or defaults to ["image", "text"] if unknown.
 
     Args:
@@ -514,7 +592,7 @@ def resolve_model(model_arg: str | None, provider: str) -> tuple[str, list[str]]
     if model_arg is None:
         model_id = DEFAULT_MODELS[provider]
         if provider == "openrouter":
-            entry = MODEL_REGISTRY.get("nano-banana-2.1", {})
+            entry = MODEL_REGISTRY.get("nano-banana-3", {})
             return model_id, entry.get("modalities", ["image", "text"])
         return model_id, ["image", "text"]
 
@@ -677,8 +755,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "-s", "--image-size",
         default=None,
-        help="Image resolution (OpenRouter only): 1K, 2K, 4K. 0.5K is accepted "
-             "only on the Gemini 3.1 Flash preview build "
+        help="Image resolution (OpenRouter only): 1K, 2K, 4K. Images-API models take "
+             "only their own sizes, some of them others such as 1.5K (see --list-models). "
+             "0.5K is accepted only on the Gemini 3.1 Flash preview build "
              "(-m google/gemini-3.1-flash-image-preview-20260226).",
     )
     parser.add_argument(
@@ -697,7 +776,8 @@ def parse_args() -> argparse.Namespace:
         "--quality",
         default=None,
         help="Quality tier for Images-API models that support it "
-             "(gpt-sunburst/gpt-flare: auto|low|medium|high|xhigh|max; grok: low|medium)",
+             "(gpt-sunburst/gpt-flare and their -2.6 versions: auto|low|medium|high|xhigh|max; "
+             "flux3.1: low|high; grok: low|medium)",
     )
     parser.add_argument(
         "--analyze",
@@ -740,7 +820,7 @@ def parse_args() -> argparse.Namespace:
         "-t", "--transparent",
         action="store_true",
         help="Generate with transparent background (requires ffmpeg + imagemagick, except "
-             "models with native transparency — gpt-sunburst, gpt-flare)",
+             "models marked 'native -t' in --list-models)",
     )
     parser.add_argument(
         "--costs",
@@ -1149,6 +1229,7 @@ def build_images_request_body(
     image_size: str | None = None,
     quality: str | None = None,
     background: str | None = None,
+    output_format: str | None = None,
     ref_images: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build a JSON body for OpenRouter's dedicated /v1/images endpoint.
@@ -1164,6 +1245,7 @@ def build_images_request_body(
         image_size: Optional resolution tier ('1K', '2K', '4K'), sent as `resolution`.
         quality: Optional quality tier, e.g. 'high'.
         background: Optional background mode, e.g. 'transparent'.
+        output_format: Optional native format, e.g. 'png'; the provider picks when omitted.
         ref_images: Optional list of reference image file paths.
 
     Returns:
@@ -1178,6 +1260,8 @@ def build_images_request_body(
         body["quality"] = quality
     if background:
         body["background"] = background
+    if output_format:
+        body["output_format"] = output_format
     if ref_images:
         refs: list[dict[str, Any]] = []
         for ref_path in ref_images:
@@ -2167,10 +2251,15 @@ def main() -> None:
     else:
         model, modalities = resolve_model(args.model, args.provider)
 
+    entry = None if args.analyze_video else registry_entry(model)
+    images_api = bool(entry and entry.get("api") == "images")
+    caps: dict[str, Any] = entry["caps"] if entry and images_api else {}
+
     # Normalize + validate image size at the CLI boundary (e.g. "2k" -> "2K").
+    # Images-API models are checked against their own size list further down.
     if args.image_size:
         size = args.image_size.strip().upper()
-        if size not in SUPPORTED_IMAGE_SIZES:
+        if size not in SUPPORTED_IMAGE_SIZES and not images_api:
             print(
                 f"ERROR: invalid --image-size '{args.image_size}'. "
                 f"Supported: {', '.join(sorted(SUPPORTED_IMAGE_SIZES))}.",
@@ -2190,9 +2279,6 @@ def main() -> None:
     # Images-API models (/v1/images) — gate every option against the model's
     # documented caps here, so an unsupported flag fails with a clear message
     # instead of an opaque upstream 400 (or a silently ignored field).
-    entry = None if args.analyze_video else registry_entry(model)
-    images_api = bool(entry and entry.get("api") == "images")
-    caps: dict[str, Any] = entry["caps"] if entry and images_api else {}
     if images_api:
         kw = next(k for k, e in MODEL_REGISTRY.items() if e is entry)
         cap_errors: list[str] = []
@@ -2413,6 +2499,8 @@ def main() -> None:
             model, prompt, args.aspect_ratio, args.image_size,
             quality=args.quality,
             background="transparent" if native_transparent else None,
+            # Ask for PNG explicitly: a JPEG provider default has no alpha channel.
+            output_format="png" if native_transparent and "output_format" in caps else None,
             ref_images=ref_images or None,
         )
     else:

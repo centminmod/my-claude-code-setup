@@ -21,8 +21,8 @@ levers, and you should use **both together**:
    paraphrase) in every frame's prompt.
 2. **Reference-image chaining** — pass an anchor image via `-r`. Needs a model that accepts
    references: the multimodal chat models (`gemini`, `geminipro`, `gpt5.4`) or an
-   Images-API model within its limit (`gpt-sunburst`, `seedream`, `mai`, `qwen`, … — see
-   `--list-models`). `riverflow`, `flux2`, `muse` and `recraft-flash` error on `-r`.
+   Images-API model within its limit (`gpt-sunburst`, `seedream`, `flux3.1`, `muse`, … — see
+   `--list-models`). `flux2` and `recraft-flash` error on `-r`.
 
 ## Step 1 — Define the preset (anchors)
 

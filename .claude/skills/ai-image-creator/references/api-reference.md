@@ -8,25 +8,32 @@ Chat models use the OpenRouter `/v1/chat/completions` endpoint, and their `modal
 |---------|----------|----------|---------------------|
 | `gemini` | [`google/gemini-3.1-flash-image`](https://openrouter.ai/google/gemini-3.1-flash-image) | chat | `["image", "text"]` |
 | `gemini-lite` | [`google/gemini-3.1-flash-lite-image`](https://openrouter.ai/google/gemini-3.1-flash-lite-image) | chat | `["image", "text"]`, 1K only |
-| `nano-banana-2.1` | [`google/gemini-nano-banana-2.1`](https://openrouter.ai/google/gemini-nano-banana-2.1) | chat | `["image", "text"]`, 1K/2K/4K (default) |
+| `nano-banana-2.1` | [`google/gemini-nano-banana-2.1`](https://openrouter.ai/google/gemini-nano-banana-2.1) | chat | `["image", "text"]`, 1K/2K/4K |
+| `nano-banana-3` | [`google/gemini-nano-banana-3`](https://openrouter.ai/google/gemini-nano-banana-3) | chat | `["image", "text"]`, 1K/2K/4K (default) |
 | `geminipro` | [`google/gemini-3-pro-image`](https://openrouter.ai/google/gemini-3-pro-image) | chat | `["image", "text"]` |
-| `riverflow` | [`sourceful/riverflow-v2-pro`](https://openrouter.ai/sourceful/riverflow-v2-pro) | chat | `["image"]` |
+| `riverflow` | [`sourceful/riverflow-v2.7-pro`](https://openrouter.ai/sourceful/riverflow-v2.7-pro) | images | resolution 1K/2K/4K, background, 10 refs, 4.5 MB request limit |
 | `flux2` | [`black-forest-labs/flux.2-max`](https://openrouter.ai/black-forest-labs/flux.2-max) | chat | `["image"]` |
+| `flux3.1` | [`black-forest-labs/flux-3-1-image`](https://openrouter.ai/black-forest-labs/flux-3-1-image) | images | resolution 1K/1.5K/2K/2.5K/3.5K/4K, quality low/high, 10 refs (min 256px per side) |
 | `gpt5.4` | [`openai/gpt-5.4-image-2`](https://openrouter.ai/openai/gpt-5.4-image-2) | chat | `["image", "text"]` |
 | `seedream` | [`bytedance-seed/seedream-5-0-lite`](https://openrouter.ai/bytedance-seed/seedream-5-0-lite) | images | resolution 2K/4K, 14 refs |
+| `seedream-5.5` | [`bytedance-seed/seedream-5-5`](https://openrouter.ai/bytedance-seed/seedream-5-5) | images | resolution 1K/1.5K/2K (Seedream default 2K), background, 10 refs |
 | `gpt-sunburst` | [`openai/gpt-image-2.5-sunburst`](https://openrouter.ai/openai/gpt-image-2.5-sunburst) | images | quality auto→max, background, 16 refs |
 | `gpt-flare` | [`openai/gpt-image-2.5-flare`](https://openrouter.ai/openai/gpt-image-2.5-flare) | images | quality auto→max, background, 16 refs |
+| `gpt-sunburst-2.6` | [`openai/gpt-image-2.6-sunburst`](https://openrouter.ai/openai/gpt-image-2.6-sunburst) | images | quality auto→max, background, 16 refs |
+| `gpt-flare-2.6` | [`openai/gpt-image-2.6-flare`](https://openrouter.ai/openai/gpt-image-2.6-flare) | images | quality auto→max, background, 16 refs |
 | `mai` | [`microsoft/mai-image-2.6`](https://openrouter.ai/microsoft/mai-image-2.6) | images | 5 refs |
-| `mai-flash` | [`microsoft/mai-image-2.6-flash`](https://openrouter.ai/microsoft/mai-image-2.6-flash) | images | 5 refs |
+| `mai-flash` | [`microsoft/mai-image-2.7-flash`](https://openrouter.ai/microsoft/mai-image-2.7-flash) | images | background, 5 refs |
 | `grok` | [`x-ai/grok-imagine-image-2.0`](https://openrouter.ai/x-ai/grok-imagine-image-2.0) | images | resolution 1K/2K, quality low/medium, 3 refs |
 | `qwen` | [`qwen/qwen-image-3`](https://openrouter.ai/qwen/qwen-image-3) | images | resolution 1K/2K, 4 refs |
 | `qwen-pro` | [`qwen/qwen-image-3-pro`](https://openrouter.ai/qwen/qwen-image-3-pro) | images | resolution 1K/2K, 4 refs |
-| `muse` | [`meta/muse-image`](https://openrouter.ai/meta/muse-image) | images | prompt only (no aspect ratio, size or refs) |
+| `muse` | [`meta/muse-image-2`](https://openrouter.ai/meta/muse-image-2) | images | resolution 512/768/1K/1.5K/2K/2.5K/3.5K/4K, 10 refs |
 | `recraft-flash` | [`recraft/recraft-v4.1-flash`](https://openrouter.ai/recraft/recraft-v4.1-flash) | images | aspect ratio only (no refs) |
 
 **Important:** Image-only chat models MUST use `"modalities": ["image"]`. Using `["image", "text"]` may cause errors with these models. The script handles this automatically when using keywords.
 
-**Reference image support:** Multimodal chat models (gemini, gemini-lite, nano-banana-2.1, geminipro, gpt5.4) accept image input via message content. Images-API models accept up to their `input_references` limit (above). Chat image-only models (riverflow, flux2) and `muse`/`recraft-flash` do not accept reference images through this script.
+**Reference image support:** Multimodal chat models (gemini, gemini-lite, nano-banana-2.1, nano-banana-3, geminipro, gpt5.4) accept image input via message content. Images-API models accept up to their `input_references` limit (above). `flux2` (chat, image-only) and `recraft-flash` do not accept reference images through this script.
+
+**Full model IDs:** an ID that isn't in the table is sent to the chat endpoint as multimodal, which image-only models can reject. This includes the versions that `riverflow`, `mai-flash` and `muse` pointed to before 2026-12-23 (`sourceful/riverflow-v2-pro`, `microsoft/mai-image-2.6-flash`, `meta/muse-image`).
 
 ---
 
@@ -196,7 +203,7 @@ https://openrouter.ai/api/v1/images
 }
 ```
 
-`-a` → `aspect_ratio`, `-s` → `resolution`, `--quality` → `quality`, native `-t` → `background: "transparent"`, `-r` → `input_references`.
+`-a` → `aspect_ratio`, `-s` → `resolution`, `--quality` → `quality`, native `-t` → `background: "transparent"` (plus `output_format: "png"` on models that take a format, because a JPEG default would drop the transparency), `-r` → `input_references`.
 
 **Response format:**
 ```json
