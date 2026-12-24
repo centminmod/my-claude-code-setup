@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -30,6 +31,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import NoReturn
 
 log = logging.getLogger("composite-banners")
 
@@ -96,9 +98,9 @@ STARTER_CONFIG = """{
     "background": {"start": "#1a1f3a", "end": "#2d1b4e"}
   },
   "fonts": {
-    "title":   ["Arial-Bold", "DejaVu-Sans-Bold", "Liberation-Sans-Bold"],
-    "tagline": ["Arial", "DejaVu-Sans", "Liberation-Sans"],
-    "url":     ["Arial", "DejaVu-Sans", "Liberation-Sans"]
+    "title":   ["Arial-Bold", "DejaVu-Sans-Bold", "Liberation-Sans-Bold", "/System/Library/Fonts/Supplemental/Arial Bold.ttf"],
+    "tagline": ["Arial", "DejaVu-Sans", "Liberation-Sans", "/System/Library/Fonts/Supplemental/Arial.ttf"],
+    "url":     ["Arial", "DejaVu-Sans", "Liberation-Sans", "/System/Library/Fonts/Supplemental/Arial.ttf"]
   },
   "banners": [
     {
@@ -139,14 +141,20 @@ HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 VALID_LAYOUTS = {"horizontal", "horizontal-compact", "centered"}
 
 
+def die(message: str, code: int = 2) -> NoReturn:
+    """Stop with an error, in JSON as well when --json was given."""
+    print(f"ERROR: {message}", file=sys.stderr)
+    if "--json" in sys.argv:
+        print(json.dumps({"ok": False, "error": message}))
+    sys.exit(code)
+
+
 # ── ImageMagick helpers ────────────────────────────────────────────────
 
 def find_magick() -> str:
     path = shutil.which("magick")
     if not path:
-        print("ERROR: ImageMagick 7 not found. Install: brew install imagemagick (macOS) "
-              "or apt install imagemagick (Linux)", file=sys.stderr)
-        sys.exit(1)
+        die("ImageMagick 7 not found. Install: brew install imagemagick (macOS) or apt install imagemagick (Linux)", 1)
     return path
 
 
@@ -173,8 +181,14 @@ def _get_available_system_fonts(magick: str) -> set[str]:
         return _font_cache
 
 
+def _font_key(name: str) -> str:
+    """Compare 'Helvetica Neue Bold' and ImageMagick's 'Helvetica-Neue-Bold' as equal."""
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
 def detect_available_font(candidates: list[str], magick: str) -> str | None:
     system_fonts = _get_available_system_fonts(magick)
+    by_key = {_font_key(font): font for font in sorted(system_fonts)}
     for candidate in candidates:
         if candidate.startswith("/"):
             if Path(candidate).exists():
@@ -183,6 +197,8 @@ def detect_available_font(candidates: list[str], magick: str) -> str | None:
         elif candidate in system_fonts:
             log.debug(f"System font found: {candidate}")
             return candidate
+        elif _font_key(candidate) in by_key:
+            return by_key[_font_key(candidate)]
     return None
 
 
@@ -201,9 +217,7 @@ def resolve_fonts(fonts_config: dict, magick: str) -> dict[str, str]:
             # Non-fatal: renderers fall back to the tagline font via fonts.get("url", fonts["tagline"])
             log.warning(f"No available font for 'url' (tried: {candidates}); falling back to tagline font '{resolved['tagline']}'")
         else:
-            print(f"ERROR: No available font for '{role}'. Tried: {candidates}", file=sys.stderr)
-            print("  Run `magick -list font` to see available fonts.", file=sys.stderr)
-            sys.exit(1)
+            die(f"No available font for '{role}'. Tried: {candidates}. Run `magick -list font` to see available fonts.", 1)
     return resolved
 
 
@@ -268,12 +282,19 @@ def load_config(config_path: Path) -> dict:
     try:
         config = json.loads(config_path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError) as e:
-        print(f"ERROR: Cannot read config: {e}", file=sys.stderr)
-        sys.exit(2)
+        die(f"Cannot read config: {e}")
 
     logo_cfg = config.get("logo", {})
     logo_cfg["_resolved_path"] = resolve_logo_path(config_path, logo_cfg.get("path", "logo.png"))
     config["logo"] = logo_cfg
+    # "preset" fills in size, layout and percentages; the entry's own values win.
+    for i, banner in enumerate(config.get("banners", [])):
+        preset = PRESET_DIMENSIONS.get(banner.get("preset", ""))
+        if preset:
+            config["banners"][i] = {
+                "name": banner["preset"], "width": preset["w"], "height": preset["h"], "category": preset["cat"],
+                **{k: v for k, v in preset.items() if k not in ("w", "h", "cat")}, **banner,
+            }
     return config
 
 
@@ -294,6 +315,9 @@ def validate_config(config: dict, magick: str) -> list[str]:
         for k in ("x", "y", "w", "h"):
             if k not in crop:
                 errors.append(f"logo.crop missing key '{k}' (required for mode='extract')")
+    ratio = logo.get("aspect_ratio")
+    if ratio and not (isinstance(ratio, list) and len(ratio) == 2 and all(isinstance(v, (int, float)) and v > 0 for v in ratio)):
+        errors.append(f"logo.aspect_ratio must be null or [width, height] above zero, not {ratio}")
     bg = logo.get("background", "white")
     if bg not in ("white", "transparent", "none"):
         errors.append(f"Invalid logo.background: '{bg}'")
@@ -332,14 +356,21 @@ def validate_config(config: dict, magick: str) -> list[str]:
 
     # Banners
     banners = config.get("banners", [])
+    if not banners:
+        errors.append("banners is empty")
     names = set()
     for i, b in enumerate(banners):
         name = b.get("name", "")
+        if b.get("preset") and b["preset"] not in PRESET_DIMENSIONS:
+            errors.append(f"Banner [{i}]: unknown preset '{b['preset']}' (see --list-presets)")
+            continue
+        if brand.get("tagline") and b.get("tagline_size_pct") is None:
+            warnings.append(f"Banner '{name}': no tagline, because tagline_size_pct is not set")
         if not name:
             errors.append(f"Banner [{i}] missing 'name'")
-        elif name in names:
+        elif name.lower() in names:  # macOS and Windows file names ignore case
             errors.append(f"Duplicate banner name: '{name}'")
-        names.add(name)
+        names.add(name.lower())
         for dim in ("width", "height"):
             val = b.get(dim, 0)
             if not isinstance(val, (int, float)) or val <= 0:
@@ -389,9 +420,7 @@ def sanitize_config(config: dict) -> None:
             )
 
     if errors:
-        for e in errors:
-            print(f"ERROR: {e}", file=sys.stderr)
-        sys.exit(2)
+        die("; ".join(errors))
 
 
 # ── Logo extraction ────────────────────────────────────────────────────
@@ -416,14 +445,9 @@ def extract_logo_mark(logo_path: Path, logo_config: dict, tmp_dir: Path, magick:
             cw, ch = int(crop["w"]), int(crop["h"])
             cx, cy = int(crop["x"]), int(crop["y"])
         except (KeyError, TypeError, ValueError):
-            print(
-                "ERROR: logo crop requires integer fields {w, h, x, y}.",
-                file=sys.stderr,
-            )
-            sys.exit(1)
+            die("logo crop requires integer fields {w, h, x, y}.", 1)
         if cw <= 0 or ch <= 0:
-            print("ERROR: logo crop w/h must be positive.", file=sys.stderr)
-            sys.exit(1)
+            die("logo crop w/h must be positive.", 1)
         geometry = f"{cw}x{ch}+{cx}+{cy}"
         cropped = tmp_dir / "logo-cropped.png"
         run_magick([magick, str(processed), "-crop", geometry, "+repage", str(cropped)])
@@ -463,7 +487,7 @@ def render_horizontal(banner: dict, brand: dict, fonts: dict, logo_path: Path,
     # Cap logo height so a wide logo's rendered width stays ≤ 40% of banner width
     # — otherwise text_x lands off the right edge (logo_aspect = w/h of the logo).
     if logo_aspect[1] > 0:
-        logo_h = min(logo_h, int(w * 0.40 * logo_aspect[1] / logo_aspect[0]))
+        logo_h = max(1, min(logo_h, int(w * 0.40 * logo_aspect[1] / logo_aspect[0])))
     logo_pad_top = (h - logo_h) // 2
     logo_w = int(logo_h * (logo_aspect[0] / logo_aspect[1]))
     text_x = logo_pad_left + logo_w + int(w * 0.03)
@@ -507,7 +531,7 @@ def render_horizontal(banner: dict, brand: dict, fonts: dict, logo_path: Path,
             url_text,
         ])
 
-    cmd.append(str(output))
+    cmd.extend(["-depth", "8", str(output)])
     run_magick(cmd)
 
 
@@ -521,10 +545,9 @@ def render_horizontal_compact(banner: dict, brand: dict, fonts: dict, logo_path:
     logo_pad = int(h * 0.1)
     # Cap logo height so a wide logo's rendered width stays ≤ 40% of banner width.
     if logo_aspect[1] > 0:
-        logo_h = min(logo_h, int(w * 0.40 * logo_aspect[1] / logo_aspect[0]))
+        logo_h = max(1, min(logo_h, int(w * 0.40 * logo_aspect[1] / logo_aspect[0])))
     logo_w = int(logo_h * (logo_aspect[0] / logo_aspect[1]))
     text_x = logo_pad + logo_w + int(w * 0.02)
-    text_y = (h - title_size) // 2 + int(title_size * 0.75)
 
     bg_spec = make_bg_spec(brand.get("background", {}))
     cmd = [
@@ -537,8 +560,8 @@ def render_horizontal_compact(banner: dict, brand: dict, fonts: dict, logo_path:
         "-font", fonts["title"],
         "-pointsize", str(title_size),
         "-fill", brand.get("title_color", "#ffffff"),
-        "-gravity", "NorthWest",
-        "-annotate", f"+{text_x}+{text_y}",
+        "-gravity", "West",
+        "-annotate", f"+{text_x}+0",
         brand.get("title", ""),
     ]
 
@@ -553,20 +576,21 @@ def render_horizontal_compact(banner: dict, brand: dict, fonts: dict, logo_path:
             "-font", fonts["tagline"],
             "-pointsize", str(tagline_size),
             "-fill", brand.get("tagline_color", "#b0b8cc"),
-            "-gravity", "NorthWest",
-            "-annotate", f"+{tagline_x}+{(h - tagline_size) // 2 + int(tagline_size * 0.75)}",
+            "-gravity", "West",
+            "-annotate", f"+{tagline_x}+0",
             brand.get("tagline", ""),
         ])
 
-    cmd.append(str(output))
+    cmd.extend(["-depth", "8", str(output)])
     run_magick(cmd)
 
 
 def render_centered(banner: dict, brand: dict, fonts: dict, logo_path: Path,
                     logo_aspect: tuple[float, float], magick: str, output: Path):
-    _ = logo_aspect  # interface consistency with horizontal renderers; centered uses -gravity North
     w, h = banner["width"], banner["height"]
     logo_h = int(h * banner.get("logo_height_pct", 45) / 100)
+    # Cap logo height so a wide logo stays within 85% of a narrow banner's width.
+    logo_h = max(1, min(logo_h, int(w * 0.85 * logo_aspect[1] / logo_aspect[0])))
     title_size = max(10, int(h * banner.get("title_size_pct", 8) / 100))
     tagline_size = max(8, int(h * banner.get("tagline_size_pct", 4) / 100))
     url_size = max(0, int(h * banner.get("url_size_pct", 0) / 100))
@@ -623,7 +647,7 @@ def render_centered(banner: dict, brand: dict, fonts: dict, logo_path: Path,
             url_text,
         ])
 
-    cmd.append(str(output))
+    cmd.extend(["-depth", "8", str(output)])
     run_magick(cmd)
 
 
@@ -637,6 +661,7 @@ LAYOUT_FUNCS = {
 # ── Format conversion ──────────────────────────────────────────────────
 
 def convert_format(png_path: Path, fmt: str, magick: str) -> Path:
+    """Convert a rendered PNG in the temp folder; returns the file to keep."""
     if fmt == "png":
         return png_path
     ext = {"webp": ".webp", "jpeg": ".jpeg", "jpg": ".jpeg"}.get(fmt, f".{fmt}")
@@ -647,7 +672,6 @@ def convert_format(png_path: Path, fmt: str, magick: str) -> Path:
     elif fmt in ("jpeg", "jpg"):
         quality_args = ["-quality", "95"]
     run_magick([magick, str(png_path)] + quality_args + [str(out_path)])
-    png_path.unlink()
     return out_path
 
 
@@ -666,8 +690,7 @@ def list_presets():
 
 def init_config(output_path: Path):
     if output_path.exists():
-        print(f"ERROR: {output_path} already exists. Remove it first or use a different path.", file=sys.stderr)
-        sys.exit(2)
+        die(f"{output_path} already exists. Remove it first or use a different path.")
     output_path.write_text(STARTER_CONFIG, encoding="utf-8")
     print(f"Created starter config: {output_path}", file=sys.stderr)
     print("Edit it with your logo path, brand text, and colors, then run --validate.", file=sys.stderr)
@@ -717,9 +740,7 @@ def main():
     # Load config
     config_path = Path(args.config)
     if not config_path.exists():
-        print(f"ERROR: Config not found: {config_path}", file=sys.stderr)
-        print("  Run --init to create a starter config.", file=sys.stderr)
-        sys.exit(2)
+        die(f"Config not found: {config_path}. Run --init to create a starter config.")
 
     config = load_config(config_path)
     sanitize_config(config)
@@ -763,6 +784,18 @@ def main():
                 print(f"\nConfig OK with {len(warns)} warning(s).", file=sys.stderr)
                 sys.exit(0)
 
+    issues = validate_config(config, magick)
+    errs = [i for i in issues if not i.startswith("WARNING:")]
+    if errs:
+        for e in errs:
+            print(f"ERROR: {e}", file=sys.stderr)
+        if args.json:
+            print(json.dumps({"ok": False, "error": "; ".join(errs), "issues": issues}))
+        sys.exit(2)
+    if not args.quiet:
+        for w in issues:
+            print(f"  {w}", file=sys.stderr)
+
     # Resolve fonts
     fonts_cfg = config.get("fonts", {})
     fonts = resolve_fonts(fonts_cfg, magick)
@@ -772,8 +805,7 @@ def main():
     logo_config = config.get("logo", {})
     logo_path = logo_config.get("_resolved_path")
     if not logo_path or not logo_path.exists():
-        print(f"ERROR: Logo not found: {logo_path}", file=sys.stderr)
-        sys.exit(1)
+        die(f"Logo not found: {logo_path}", 1)
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="composite-banners-"))
     try:
@@ -783,12 +815,13 @@ def main():
 
         # Filter banners
         brand = config.get("brand", {})
+        # In -annotate and label: text, % and \\ start an escape.
+        brand.update({k: str(brand[k]).replace("\\", "\\\\").replace("%", "%%") for k in ("title", "tagline", "url_text") if brand.get(k)})
         banners = config.get("banners", [])
         if args.name:
             banners = [b for b in banners if b.get("name") == args.name]
             if not banners:
-                print(f"ERROR: No banner named '{args.name}'. Available: {[b['name'] for b in config.get('banners', [])]}", file=sys.stderr)
-                sys.exit(1)
+                die(f"No banner named '{args.name}'. Available: {', '.join(b['name'] for b in config['banners'])}", 1)
 
         # --dry-run
         if args.dry_run:
@@ -807,7 +840,9 @@ def main():
 
         for b in banners:
             name = b.get("name", "unnamed")
-            output = output_dir / f"{name}.png"
+            # Rendered under a fixed name in the temp folder: ImageMagick gives % and
+            # : in a file name a meaning, and the output folder may hold a user's own PNG.
+            rendered = tmp_dir / "banner.png"
             layout = b.get("layout", "")
             func = LAYOUT_FUNCS.get(layout)
             if not func:
@@ -817,18 +852,23 @@ def main():
                 continue
 
             try:
-                func(b, brand, fonts, logo_mark, logo_aspect, magick, output)
-                # Convert format if needed
-                final_path = convert_format(output, args.format, magick) if args.format != "png" else output
-                # Verify
-                # -format avoids parsing the default identify line, which breaks
-                # on filenames containing spaces.
-                result = run_magick([magick, "identify", "-format", "%wx%h", str(final_path)], check=False)
-                dims = result.stdout.strip() if result.returncode == 0 else "?"
-                size_bytes = final_path.stat().st_size if final_path.exists() else 0
+                rendered.unlink(missing_ok=True)
+                func(b, brand, fonts, logo_mark, logo_aspect, magick, rendered)
+                converted = convert_format(rendered, args.format, magick)
+                width, height = get_image_dimensions(converted, magick)
+                if (width, height) != (b["width"], b["height"]):
+                    raise RuntimeError(f"rendered at {width}x{height} instead of {b['width']}x{b['height']}")
+                final_path = output_dir / f"{name}{converted.suffix}"
+                temp = output_dir / f".{os.urandom(6).hex()}.tmp"
+                try:
+                    shutil.copyfile(converted, temp)
+                    temp.replace(final_path)  # in one step, and never through a link left at that name
+                finally:
+                    temp.unlink(missing_ok=True)
+                size_bytes = final_path.stat().st_size
                 if not args.quiet:
-                    print(f"  OK: {final_path.name}  {dims}  [{b.get('category', '?')}]  ({size_bytes / 1024:.1f} KB)", file=sys.stderr)
-                generated.append({"name": name, "file": str(final_path), "dimensions": dims, "size_bytes": size_bytes})
+                    print(f"  OK: {final_path.name}  {width}x{height}  [{b.get('category', '?')}]  ({size_bytes / 1024:.1f} KB)", file=sys.stderr)
+                generated.append({"name": name, "file": str(final_path), "dimensions": f"{width}x{height}", "size_bytes": size_bytes})
             except Exception as e:
                 if not args.quiet:
                     print(f"  FAIL: {name}: {e}", file=sys.stderr)
