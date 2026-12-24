@@ -6,15 +6,13 @@ Step-by-step instructions to configure all required services for the ai-image-cr
 
 - **uv** (Python runner): Install via `curl -LsSf https://astral.sh/uv/install.sh | sh` or `brew install uv`
 - **Python 3.10+**: Bundled with uv or install separately
-- A Cloudflare account (free tier works)
-- An OpenRouter account and/or Google AI Studio account
+- An OpenRouter account and/or a Google AI Studio account
+- Optional: a Cloudflare account (free tier works), to send requests through AI Gateway. With only `AI_IMG_CREATOR_OPENROUTER_KEY` set, skip steps 3 and 4.
 
-### Optional (for transparent mode `-t`)
+### Optional
 
-- **FFmpeg 4.3+**: `brew install ffmpeg` (macOS) / `apt install ffmpeg` (Linux)
-- **ImageMagick 7+**: `brew install imagemagick` (macOS) / `apt install imagemagick` (Linux)
-
-These are only needed if you use the `-t` flag for transparent background generation.
+- **ImageMagick 7+**: `brew install imagemagick` (macOS) / `apt install imagemagick` (Linux). Converts formats, makes previews and contact sheets, renders composite banners.
+- **FFmpeg 4.3+**: `brew install ffmpeg` (macOS) / `apt install ffmpeg` (Linux). Needed for `-t` on models without real transparency, and for video frame checks.
 
 ---
 
@@ -87,7 +85,14 @@ Store your API keys securely in Cloudflare so they're never sent in request head
 
 ## 5. Set Environment Variables
 
-Add these to your shell profile or system environment variables.
+Add these to your shell profile or system environment variables. Or put the same `NAME=value` lines in a file named `.env`:
+
+- `scripts/.env`, beside `generate-image.py`. This is the only way in a claude.ai upload. Keep it out of git.
+- `.env` in the project folder.
+
+A variable that is already set wins, then `scripts/.env`, then the project's file.
+
+OpenRouter is the default. `--provider google` calls Google AI Studio with `AI_IMG_CREATOR_GEMINI_KEY` or the gateway; it serves only the Gemini and Nano Banana models.
 
 ### macOS / Linux
 
@@ -214,7 +219,7 @@ Environment variables are not set or not exported. Run `echo $AI_IMG_CREATOR_CF_
 Install uv: `curl -LsSf https://astral.sh/uv/install.sh | sh` or `brew install uv`
 
 ### Gateway returns unexpected errors
-Test direct mode by temporarily unsetting CF variables:
+Test direct mode by temporarily unsetting the CF variables. If they come from a `.env` file, comment them out there instead:
 ```bash
 unset AI_IMG_CREATOR_CF_ACCOUNT_ID
 /ai-image-creator

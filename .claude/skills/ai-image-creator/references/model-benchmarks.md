@@ -2,7 +2,7 @@
 
 Measured cost, time and output for each image model on one fixed prompt, so model choice can be
 based on real numbers instead of list prices. Re-run with the `ai-image-test-run` skill; add each new
-run as a dated section below and update the headline figures in `SKILL.md` → Model Selection.
+run as a dated section below and update the headline figures in `SKILL.md` → Choose the model.
 
 > **Keywords changed on 2026-12-23:** `muse` now runs Muse Image 2, `mai-flash` runs MAI-Image-2.7
 > Flash and `riverflow` runs Riverflow v2.7 Pro. The Run 1 rows for `muse` and `mai-flash` measured

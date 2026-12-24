@@ -1,42 +1,12 @@
 #!/usr/bin/env python3
-"""AI Image Generator — Generate PNG images via multiple OpenRouter models or Google AI Studio.
+"""Generate, edit and analyze images through OpenRouter or Google AI Studio.
 
-Supports multiple image generation models via keyword shortcuts:
-    gemini        — Google Gemini 3.1 Flash (multimodal)
-    gemini-lite   — Google Gemini 3.1 Flash Lite (multimodal, fast, 1K only)
-    nano-banana-2.1 — Google Nano Banana 2.1 (multimodal, Flash-tier successor to gemini)
-    nano-banana-3 — Google Nano Banana 3 (default, multimodal, successor to Nano Banana 2.1)
-    geminipro     — Google Gemini 3 Pro (multimodal, highest quality)
-    flux2         — Black Forest Labs FLUX.2 Max (image-only)
-    gpt5.4        — OpenAI GPT-5.4 Image 2 (multimodal, 272K context)
-  Via the OpenRouter Images API (/v1/images):
-    riverflow     — Sourceful Riverflow v2.7 Pro (10 refs, native transparency)
-    flux3.1       — Black Forest Labs FLUX 3.1 Image (10 refs, 1K-4K)
-    seedream      — ByteDance Seedream 5.0 Lite (2K/4K)
-    seedream-5.5  — ByteDance Seedream 5.5 (1K-2K, native transparency)
-    gpt-sunburst  — OpenAI GPT Image 2.5 Sunburst (precision, native transparency)
-    gpt-flare     — OpenAI GPT Image 2.5 Flare (speed, native transparency)
-    gpt-sunburst-2.6 / gpt-flare-2.6 — OpenAI GPT Image 2.6 (~3x the 2.5 cost by default)
-    mai / mai-flash — Microsoft MAI-Image-2.6 / 2.7 Flash (multi-reference editing)
-    grok          — xAI Grok Imagine Image 2.0
-    qwen / qwen-pro — Qwen Image 3 / 3 Pro (small-text rendering)
-    muse          — Meta Muse Image 2 (10 refs, up to 4K at a flat $0.01)
-    recraft-flash — Recraft V4.1 Flash (cheapest, fastest drafts)
+Routes through Cloudflare AI Gateway BYOK when configured, with a fallback to
+the direct API. Uses only the Python standard library; ImageMagick and ffmpeg
+are optional and only needed for format conversion, previews and green screens.
 
-Routes through Cloudflare AI Gateway BYOK when configured, with automatic
-fallback to direct API calls. Uses only Python stdlib (no pip dependencies).
-
-Also analyzes video via OpenRouter video-input LLMs (--analyze-video), returning
-a structured JSON description by default (or --prose free text) to seed prompts
-for generating or extending videos.
-
-Usage:
-    uv run python generate-image.py --output path.png --prompt "description"
-    uv run python generate-image.py --output path.png --model riverflow --prompt "description"
-    uv run python generate-image.py --output path.png --prompt-file prompt.txt
-    uv run python generate-image.py --analyze-video -r clip.mp4 --model mimo
-    uv run python generate-image.py --analyze-video -r https://youtu.be/ID --model video-quality
-    uv run python generate-image.py --list-models
+Every run prints JSON on stdout and progress on stderr. See --help, and
+--list-models for the models and their limits.
 """
 
 from __future__ import annotations
@@ -44,19 +14,41 @@ from __future__ import annotations
 import argparse
 import atexit
 import base64
+import difflib
+import http.client
+import itertools
 import json
 import logging
+import math
 import os
+import re
 import shutil
+import signal
+import ssl
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
+import zlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
-from typing import Any  # noqa: F401 — used in type hints below
+from typing import Any, Iterator, NamedTuple, NoReturn, Sequence
+
+try:
+    import fcntl
+except ImportError:  # Windows: costs.json is then written without a lock
+    fcntl = None  # type: ignore[assignment]
+
+# A reference or analysis image ready to send: (MIME type, base64 text)
+EncodedImage = tuple[str, str]
 
 # Default models per provider
 DEFAULT_MODELS = {
@@ -64,209 +56,207 @@ DEFAULT_MODELS = {
     "google": "gemini-nano-banana-3",
 }
 
+# Aspect ratios each family takes, from GET /api/v1/images/models (2026-12-23).
+_GEMINI_RATIOS = "1:1 16:9 9:16 3:2 2:3 4:3 3:4 4:5 5:4 21:9 1:4 4:1 1:8 8:1".split()
+_GPT_RATIOS = "1:1 16:9 9:16 3:2 2:3 4:3 3:4 4:5 5:4 21:9 2:1 1:2 3:1 1:3 auto".split()
+_MAI_RATIOS = "1:1 16:9 9:16 3:2 2:3 4:3 3:4 auto".split()
+_QWEN_RATIOS = "1:1 16:9 9:16 3:2 2:3 4:3 3:4 4:5 5:4 2:1 1:2 4:1 1:4".split()
+_SEEDREAM_RATIOS = "1:1 16:9 9:16 3:2 2:3 4:3 3:4 4:5 5:4 21:9 9:21 2:1 1:2 20:9 9:20 19.5:9 9:19.5 auto".split()
+_GPT_QUALITY = ["auto", "low", "medium", "high", "xhigh", "max"]
+_ALPHA = ["auto", "transparent", "opaque"]
+
 # Model registry — maps keyword shortcuts to model metadata.
 # Entries without "api" use the OpenRouter /v1/chat/completions endpoint:
 # image-only models use modalities: ["image"], multimodal use ["image", "text"].
-# Entries with "api": "images" use the dedicated OpenRouter /v1/images endpoint;
-# their "caps" mirror that model's supported_parameters from
-# GET /api/v1/images/models (value lists, or the max for input_references) and
-# gate -a/-s/--quality/-t/-r at the CLI boundary. Prices are the real OpenRouter
-# cost at default settings, measured on the Opus robot benchmark (2026-09-28) —
-# see references/model-benchmarks.md for time, output format and notes. Prices
-# "with 2 refs" come from the 2026-12-23 ten-robot scene; "list" and "est."
-# prices are not measured.
+# Entries with "api": "images" use the dedicated OpenRouter /v1/images endpoint.
+# "caps" mirrors the model's supported_parameters from GET /api/v1/images/models
+# (value lists, or the max for input_references) and gates -a/-s/--quality/-t/-r
+# before anything is sent; a chat entry lists only what is known to apply there.
+# "max_ref_bytes" (all references of a request) and "min_ref_side" (pixels) are
+# limits the endpoint list does not publish.
+# Descriptions are "<name> — <use>; <price>": --list-models prints them and the
+# ai-image-test-run benchmark reads the name. Prices are real OpenRouter bills
+# (references/model-benchmarks.md) unless marked "est.".
 MODEL_REGISTRY: dict[str, dict[str, Any]] = {
-    "gemini": {
-        "id": "google/gemini-3.1-flash-image",
+    "nano-banana-3": {
+        "id": "google/gemini-nano-banana-3",
         "modalities": ["image", "text"],
-        "description": "Google Gemini 3.1 Flash — multimodal (text+image), previous default; ~$0.067/image at 1K",
-    },
-    "gemini-lite": {
-        "id": "google/gemini-3.1-flash-lite-image",
-        "modalities": ["image", "text"],
-        "description": "Google Gemini 3.1 Flash Lite — multimodal, ~5s, 1K only; ~$0.034/image (half of Flash)",
+        "caps": {"aspect_ratio": _GEMINI_RATIOS, "resolution": ["1K", "2K", "4K"], "input_references": 14},
+        "description": "Google Nano Banana 3 — default, best with a cast of characters; $0.038 at 1K, $0.061 at 2K",
     },
     "nano-banana-2.1": {
         "id": "google/gemini-nano-banana-2.1",
         "modalities": ["image", "text"],
-        "description": "Google Nano Banana 2.1 — multimodal (text+image), previous default, Flash-tier successor to Nano Banana 2, 1K/2K/4K; ~$0.038/image at 1K (~44% less than gemini)",
+        "caps": {"aspect_ratio": _GEMINI_RATIOS, "resolution": ["1K", "2K", "4K"], "input_references": 14},
+        "description": "Google Nano Banana 2.1 — previous default; $0.038 at 1K, $0.058 at 2K",
     },
-    "nano-banana-3": {
-        "id": "google/gemini-nano-banana-3",
+    "gemini": {
+        "id": "google/gemini-3.1-flash-image",
         "modalities": ["image", "text"],
-        "description": "Google Nano Banana 3 — multimodal (text+image), default, successor to Nano Banana 2.1 at the same list price, 1K/2K/4K, 128K context; ~$0.038/image at 1K, ~$0.061 at 2K",
+        "caps": {"aspect_ratio": _GEMINI_RATIOS, "resolution": ["1K", "2K", "4K"], "input_references": 14},
+        "description": "Google Gemini 3.1 Flash — older default (Nano Banana 2); $0.067 at 1K, $0.102 at 2K",
+    },
+    "gemini-lite": {
+        "id": "google/gemini-3.1-flash-lite-image",
+        "modalities": ["image", "text"],
+        "caps": {"aspect_ratio": _GEMINI_RATIOS, "resolution": ["1K"], "input_references": 14},
+        "description": "Google Gemini 3.1 Flash Lite — fast drafts, ~5s; $0.034",
     },
     "geminipro": {
         "id": "google/gemini-3-pro-image",
         "modalities": ["image", "text"],
-        "description": "Google Gemini 3 Pro — multimodal (text+image), highest quality",
-    },
-    "riverflow": {
-        "id": "sourceful/riverflow-v2.7-pro",
-        "modalities": ["image"],
-        "api": "images",
-        "caps": {
-            "aspect_ratio": True,
-            "resolution": ["1K", "2K", "4K"],
-            "output_format": ["png", "jpeg", "webp"],
-            "background": ["auto", "transparent", "opaque"],
-            "input_references": 10,
-        },
-        "description": "Sourceful Riverflow v2.7 Pro — reasoning-planned generation and editing, native transparency; ~$0.265/image at 2K with 2 refs (list $0.15; final cost varies per job), slow (~164s); requests over 4.5 MB are rejected",
-    },
-    "flux2": {
-        "id": "black-forest-labs/flux.2-max",
-        "modalities": ["image"],
-        "description": "Black Forest Labs FLUX.2 Max — image-only, high quality",
-    },
-    "flux3.1": {
-        "id": "black-forest-labs/flux-3-1-image",
-        "modalities": ["image"],
-        "api": "images",
-        "caps": {
-            "aspect_ratio": True,
-            "resolution": ["1K", "1.5K", "2K", "2.5K", "3.5K", "4K"],
-            "quality": ["low", "high"],
-            "input_references": 10,
-        },
-        "description": "Black Forest Labs FLUX 3.1 Image — generation and multi-reference editing, refs included in the price; ~$0.045/image at 2K, list $0.0225 at 1K, $0.21 at 4K (--quality low: $0.011 / $0.03 / $0.083)",
-    },
-    "seedream": {
-        "id": "bytedance-seed/seedream-5-0-lite",
-        "modalities": ["image"],
-        "api": "images",
-        "caps": {"aspect_ratio": True, "resolution": ["2K", "4K"], "input_references": 14},
-        "description": "ByteDance Seedream 5.0 Lite — $0.035/image, 2K/4K, web-connected retrieval",
-    },
-    "seedream-5.5": {
-        "id": "bytedance-seed/seedream-5-5",
-        "modalities": ["image"],
-        "api": "images",
-        "caps": {
-            "aspect_ratio": True,
-            "resolution": ["1K", "1.5K", "2K"],
-            "output_format": ["png", "jpeg"],
-            "background": ["auto", "transparent", "opaque"],
-            "input_references": 10,
-        },
-        "description": "ByteDance Seedream 5.5 — generation and editing, native transparency; ~$0.036/image at 2K 16:9 with 2 refs; list $0.02 up to ~2.6 MP, $0.035 above, +$0.008/ref",
+        "caps": {"aspect_ratio": _GEMINI_RATIOS[:10], "resolution": ["1K", "2K", "4K"], "input_references": 14},
+        "description": "Google Gemini 3 Pro — highest Gemini tier; $0.142 at 2K",
     },
     "gpt5.4": {
         "id": "openai/gpt-5.4-image-2",
         "modalities": ["image", "text"],
-        "description": "OpenAI GPT-5.4 Image 2 — multimodal (text+image), 272K context",
-    },
-    "gpt-sunburst": {
-        "id": "openai/gpt-image-2.5-sunburst",
-        "modalities": ["image"],
-        "api": "images",
-        "caps": {
-            "aspect_ratio": True,
-            "quality": ["auto", "low", "medium", "high", "xhigh", "max"],
-            "background": ["auto", "transparent", "opaque"],
-            "input_references": 16,
-        },
-        "description": "OpenAI GPT Image 2.5 Sunburst — precision tier, editing accuracy, native transparency; ~$0.015/image at default quality (token-billed)",
-    },
-    "gpt-flare": {
-        "id": "openai/gpt-image-2.5-flare",
-        "modalities": ["image"],
-        "api": "images",
-        "caps": {
-            "aspect_ratio": True,
-            "quality": ["auto", "low", "medium", "high", "xhigh", "max"],
-            "background": ["auto", "transparent", "opaque"],
-            "input_references": 16,
-        },
-        "description": "OpenAI GPT Image 2.5 Flare — speed tier, high-volume/prototyping, native transparency; ~$0.015/image at default quality (token-billed)",
-    },
-    "gpt-sunburst-2.6": {
-        "id": "openai/gpt-image-2.6-sunburst",
-        "modalities": ["image"],
-        "api": "images",
-        "caps": {
-            "aspect_ratio": True,
-            "quality": ["auto", "low", "medium", "high", "xhigh", "max"],
-            "output_format": ["png", "jpeg", "webp", "gif"],
-            "background": ["auto", "transparent", "opaque"],
-            "input_references": 16,
-        },
-        "description": "OpenAI GPT Image 2.6 Sunburst — detail tier for dense, text-heavy layouts and consistent edits, native transparency; ~$0.162/image with 2 refs at the default auto quality; est. $0.046 at --quality medium, $0.027 at low",
-    },
-    "gpt-flare-2.6": {
-        "id": "openai/gpt-image-2.6-flare",
-        "modalities": ["image"],
-        "api": "images",
-        "caps": {
-            "aspect_ratio": True,
-            "quality": ["auto", "low", "medium", "high", "xhigh", "max"],
-            "output_format": ["png", "jpeg", "webp", "gif"],
-            "background": ["auto", "transparent", "opaque"],
-            "input_references": 16,
-        },
-        "description": "OpenAI GPT Image 2.6 Flare — speed tier, native transparency; ~$0.140/image with 2 refs at the default auto quality; est. $0.046 at --quality medium, $0.027 at low",
-    },
-    "mai": {
-        "id": "microsoft/mai-image-2.6",
-        "modalities": ["image"],
-        "api": "images",
-        "caps": {"aspect_ratio": True, "input_references": 5},
-        "description": "Microsoft MAI-Image-2.6 — precision tier, multi-reference editing (people/products/styles); ~$0.041/image",
-    },
-    "mai-flash": {
-        "id": "microsoft/mai-image-2.7-flash",
-        "modalities": ["image"],
-        "api": "images",
-        "caps": {
-            "aspect_ratio": True,
-            "background": ["opaque", "transparent"],
-            "input_references": 5,
-        },
-        "description": "Microsoft MAI-Image-2.7 Flash — lower-latency MAI tier, same 5-ref editing, native transparency; ~$0.022/image with 2 refs, est. $0.011 without (token-billed); loses characters in crowded scenes",
-    },
-    "grok": {
-        "id": "x-ai/grok-imagine-image-2.0",
-        "modalities": ["image"],
-        "api": "images",
-        "caps": {
-            "aspect_ratio": True,
-            "resolution": ["1K", "2K"],
-            "quality": ["low", "medium"],
-            "input_references": 3,
-        },
-        "description": "xAI Grok Imagine Image 2.0 — ~$0.06/image billed (listed $0.04; +$0.01/ref), 1K/2K, low/medium quality, slow (~66s)",
-    },
-    "qwen": {
-        "id": "qwen/qwen-image-3",
-        "modalities": ["image"],
-        "api": "images",
-        "caps": {"aspect_ratio": True, "resolution": ["1K", "2K"], "input_references": 4},
-        "description": "Qwen Image 3 — $0.03/image, precise text rendering down to 10px (posters, UI, infographics)",
-    },
-    "qwen-pro": {
-        "id": "qwen/qwen-image-3-pro",
-        "modalities": ["image"],
-        "api": "images",
-        "caps": {"aspect_ratio": True, "resolution": ["1K", "2K"], "input_references": 4},
-        "description": "Qwen Image 3 Pro — $0.04/image, Qwen Image 3 with richer world knowledge",
+        "caps": {"aspect_ratio": "1:1 3:2 2:3 4:3 3:4 16:9 9:16 21:9 4:5 5:4 auto".split(), "resolution": [], "input_references": 16},
+        "description": "OpenAI GPT-5.4 Image 2 — multimodal, 272K context; token-billed, not measured",
     },
     "muse": {
         "id": "meta/muse-image-2",
         "modalities": ["image"],
         "api": "images",
         "caps": {
-            "aspect_ratio": True,
+            "aspect_ratio": "1:1 16:9 9:16 3:2 2:3 4:3 3:4 4:5 5:4 21:9 9:21 2:1 1:2 3:1 1:3 4:1 1:4 5:2 7:5 5:7 "
+                            "2.35:1 20:9 9:20 19.5:9 9:19.5".split(),
             "resolution": ["512", "768", "1K", "1.5K", "2K", "2.5K", "3.5K", "4K"],
             "input_references": 10,
         },
-        "description": "Meta Muse Image 2 — generation and editing that keeps subjects and style consistent across a series; $0.01/image at 2K, same list price at every size up to 4K",
+        "description": "Meta Muse Image 2 — cheapest above 1K, keeps characters across a series; $0.010 at any size",
     },
     "recraft-flash": {
         "id": "recraft/recraft-v4.1-flash",
         "modalities": ["image"],
         "api": "images",
-        "caps": {"aspect_ratio": True},
-        "description": "Recraft V4.1 Flash — $0.007/image, ~1.5s, ~1K drafts; text-to-image only (no -r)",
+        "caps": {"aspect_ratio": "1:1 16:9 9:16 3:2 2:3 4:3 3:4 4:5 5:4 2:1 1:2 auto".split()},
+        "description": "Recraft V4.1 Flash — throwaway drafts, ~5s; $0.007",
+    },
+    "gpt-flare": {
+        "id": "openai/gpt-image-2.5-flare",
+        "modalities": ["image"],
+        "api": "images",
+        "caps": {"aspect_ratio": _GPT_RATIOS, "quality": _GPT_QUALITY, "background": _ALPHA, "input_references": 16,
+                 "output_format": ["png", "jpeg", "webp"]},
+        "description": "OpenAI GPT Image 2.5 Flare — transparency and quick cheap edits; ~$0.015",
+    },
+    "gpt-sunburst": {
+        "id": "openai/gpt-image-2.5-sunburst",
+        "modalities": ["image"],
+        "api": "images",
+        "caps": {"aspect_ratio": _GPT_RATIOS, "quality": _GPT_QUALITY, "background": _ALPHA, "input_references": 16,
+                 "output_format": ["png", "jpeg", "webp"]},
+        "description": "OpenAI GPT Image 2.5 Sunburst — precise edits; ~$0.015",
+    },
+    "gpt-flare-2.6": {
+        "id": "openai/gpt-image-2.6-flare",
+        "modalities": ["image"],
+        "api": "images",
+        "caps": {
+            "aspect_ratio": _GPT_RATIOS, "quality": _GPT_QUALITY, "background": _ALPHA, "input_references": 16,
+            "output_format": ["png", "jpeg", "webp", "gif"],
+        },
+        "description": "OpenAI GPT Image 2.6 Flare — speed tier; ~$0.140 with 2 refs, est. $0.046 at --quality medium",
+    },
+    "gpt-sunburst-2.6": {
+        "id": "openai/gpt-image-2.6-sunburst",
+        "modalities": ["image"],
+        "api": "images",
+        "caps": {
+            "aspect_ratio": _GPT_RATIOS, "quality": _GPT_QUALITY, "background": _ALPHA, "input_references": 16,
+            "output_format": ["png", "jpeg", "webp", "gif"],
+        },
+        "description": "OpenAI GPT Image 2.6 Sunburst — dense, text-heavy layouts; ~$0.162 with 2 refs, est. $0.046 at --quality medium",
+    },
+    "qwen": {
+        "id": "qwen/qwen-image-3",
+        "modalities": ["image"],
+        "api": "images",
+        "caps": {"aspect_ratio": _QWEN_RATIOS, "resolution": ["1K", "2K"], "input_references": 3},
+        "description": "Qwen Image 3 — small legible text: posters, UI, infographics; $0.030",
+    },
+    "qwen-pro": {
+        "id": "qwen/qwen-image-3-pro",
+        "modalities": ["image"],
+        "api": "images",
+        "caps": {"aspect_ratio": _QWEN_RATIOS, "resolution": ["1K", "2K"], "input_references": 3},
+        "description": "Qwen Image 3 Pro — qwen with more world knowledge; $0.040 at 1K, list $0.075 at 2K",
+    },
+    "flux3.1": {
+        "id": "black-forest-labs/flux-3-1-image",
+        "modalities": ["image"],
+        "api": "images",
+        "caps": {
+            "aspect_ratio": "1:1 16:9 9:16 3:2 2:3 4:3 3:4 4:5 5:4 21:9 9:21 2:1 1:2 7:5 5:7 auto".split(),
+            "resolution": ["1K", "1.5K", "2K", "2.5K", "3.5K", "4K"],
+            "quality": ["low", "high"],
+            "input_references": 10,
+        },
+        "min_ref_side": 256,
+        "description": "Black Forest Labs FLUX 3.1 Image — typography, fine detail; list $0.023 at 1K, $0.045 at 2K, list $0.21 at 4K",
+    },
+    "flux2": {
+        "id": "black-forest-labs/flux.2-max",
+        "modalities": ["image"],
+        "caps": {"aspect_ratio": "1:1 4:3 3:4 3:2 2:3 16:9 9:16 21:9 auto".split(), "resolution": []},
+        "description": "Black Forest Labs FLUX.2 Max — illustration, clean lines; list $0.07 per megapixel",
+    },
+    "seedream-5.5": {
+        "id": "bytedance-seed/seedream-5-5",
+        "modalities": ["image"],
+        "api": "images",
+        "caps": {
+            "aspect_ratio": _SEEDREAM_RATIOS, "resolution": ["1K", "1.5K", "2K"], "background": _ALPHA,
+            "input_references": 10, "output_format": ["png", "jpeg"],
+        },
+        "description": "ByteDance Seedream 5.5 — soft, muted look; ~$0.036 at 2K with 2 refs",
+    },
+    "seedream": {
+        "id": "bytedance-seed/seedream-5-0-lite",
+        "modalities": ["image"],
+        "api": "images",
+        "caps": {"aspect_ratio": _SEEDREAM_RATIOS, "resolution": ["2K", "4K"], "input_references": 14},
+        "description": "ByteDance Seedream 5.0 Lite — web-connected knowledge; $0.035",
+    },
+    "mai-flash": {
+        "id": "microsoft/mai-image-2.7-flash",
+        "modalities": ["image"],
+        "api": "images",
+        "caps": {"aspect_ratio": _MAI_RATIOS, "background": ["opaque", "transparent"], "input_references": 5},
+        "description": "Microsoft MAI-Image-2.7 Flash — compositing, loses characters in crowds; ~$0.022 with 2 refs",
+    },
+    "mai": {
+        "id": "microsoft/mai-image-2.6",
+        "modalities": ["image"],
+        "api": "images",
+        "caps": {"aspect_ratio": _MAI_RATIOS, "input_references": 5},
+        "description": "Microsoft MAI-Image-2.6 — compositing people, products and styles; ~$0.041",
+    },
+    "grok": {
+        "id": "x-ai/grok-imagine-image-2.0",
+        "modalities": ["image"],
+        "api": "images",
+        "caps": {
+            "aspect_ratio": "1:1 16:9 9:16 3:2 2:3 4:3 3:4 21:9 2:1 1:2 5:2 20:9 9:20 19.5:9 9:19.5 auto".split(),
+            "resolution": ["1K", "2K"],
+            "quality": ["auto", "low", "medium"],
+            "input_references": 5,
+        },
+        "description": "xAI Grok Imagine Image 2.0 — moodier shading, ~66s; $0.060, +$0.01 per ref",
+    },
+    "riverflow": {
+        "id": "sourceful/riverflow-v2.7-pro",
+        "modalities": ["image"],
+        "api": "images",
+        "caps": {
+            "aspect_ratio": "1:1 16:9 9:16 3:2 2:3 4:3 3:4 4:5 5:4 21:9 auto".split(),
+            "resolution": ["1K", "2K", "4K"], "background": _ALPHA, "input_references": 10,
+            "output_format": ["png", "jpeg", "webp"],
+        },
+        # Requests over 4.5 MB are rejected, and base64 adds a third.
+        "max_ref_bytes": 3_200_000,
+        "description": "Sourceful Riverflow v2.7 Pro — artistic, plans first, ~164s; ~$0.265 at 2K with 2 refs",
     },
 }
 
@@ -278,15 +268,12 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
 # models API; entries are ordered cheapest-first (by input price).
 VIDEO_MODEL_REGISTRY: dict[str, dict[str, Any]] = {
     "qwen3.5-flash":      {"id": "qwen/qwen3.5-flash-02-23",      "in": 0.065,  "out": 0.26,  "ctx": "1M",   "description": "Qwen3.5 Flash — rock-bottom cost"},
-    "seed-1.6-flash":     {"id": "bytedance-seed/seed-1.6-flash", "in": 0.075,  "out": 0.30,  "ctx": "262K", "description": "ByteDance Seed 1.6 Flash"},
     "seed-2.0-mini":      {"id": "bytedance-seed/seed-2.0-mini",  "in": 0.10,   "out": 0.40,  "ctx": "262K", "description": "ByteDance Seed 2.0 Mini"},
-    "mimo":               {"id": "xiaomi/mimo-v2.5",              "in": 0.14,   "out": 0.28,  "ctx": "1M",   "description": "Xiaomi MiMo v2.5 — balanced, cheap (+audio input)"},
     "qwen3.6-35b":        {"id": "qwen/qwen3.6-35b-a3b",          "in": 0.14,   "out": 1.00,  "ctx": "262K", "description": "Qwen3.6 35B-A3B (MoE)"},
     "qwen3.6-flash":      {"id": "qwen/qwen3.6-flash",            "in": 0.1875, "out": 1.125, "ctx": "1M",   "description": "Qwen3.6 Flash"},
     "step-3.7-flash":     {"id": "stepfun/step-3.7-flash",        "in": 0.20,   "out": 1.15,  "ctx": "256K", "description": "StepFun Step 3.7 Flash"},
     "gemini3-flash-lite": {"id": "google/gemini-3.1-flash-lite",  "in": 0.25,   "out": 1.50,  "ctx": "1M",   "description": "Google Gemini 3.1 Flash Lite (+audio input)"},
     "seed-2.0-lite":      {"id": "bytedance-seed/seed-2.0-lite",  "in": 0.25,   "out": 2.00,  "ctx": "262K", "description": "ByteDance Seed 2.0 Lite"},
-    "seed-1.6":           {"id": "bytedance-seed/seed-1.6",       "in": 0.25,   "out": 2.00,  "ctx": "262K", "description": "ByteDance Seed 1.6"},
     "qwen3.5-plus":       {"id": "qwen/qwen3.5-plus-02-15",       "in": 0.26,   "out": 1.56,  "ctx": "1M",   "description": "Qwen3.5 Plus"},
     "minimax-m3":         {"id": "minimax/minimax-m3",            "in": 0.30,   "out": 1.20,  "ctx": "1M",   "description": "MiniMax M3"},
     "qwen3.6-plus":       {"id": "qwen/qwen3.6-plus",             "in": 0.325,  "out": 1.95,  "ctx": "1M",   "description": "Qwen3.6 Plus"},
@@ -314,7 +301,7 @@ VIDEO_MIME_MAP = {
     ".avi": "video/x-msvideo",
 }
 
-# Structured-output JSON Schema for --analyze-video (the default mode). All 15
+# Structured-output JSON Schema for --analyze-video (the default mode). All
 # registered video models report `structured_outputs: true` on OpenRouter, so
 # strict json_schema is the default; --prose opts out to free-form text.
 # Strict mode requires every property in `required` and additionalProperties:false
@@ -446,8 +433,7 @@ VERIFY_JSON_SCHEMA: dict[str, Any] = {
 VERIFY_PROMPT_HEADER = (
     "You are verifying a prior analysis of a video against still frames extracted "
     "from the SAME video. The frames are in chronological order; their timestamps "
-    "are listed below. A tiled contact sheet of all frames is included first, "
-    "followed by individual full frames.\n\n"
+    "are listed below. A tiled contact sheet of all frames may come first.\n\n"
     "For each substantive visual claim in the prior analysis JSON, classify it "
     "STRICTLY from what the frames show: `supported`, `contradicted`, or "
     "`not_visible`. Judge only from the frames — do not re-imagine the video. If a "
@@ -492,7 +478,8 @@ def _load_dotenv() -> None:
     Search order (first found wins per key):
       1. .env in the same directory as this script (skill-level, trusted)
       2. .env in the current working directory (project-level, restricted)
-    Keys already present in os.environ are never overwritten. The CWD .env is
+    Called from main(), never on import: the benchmark and the tests import this
+    file for its registry. Variables already set (and not empty) win. The CWD .env is
     restricted to `_CWD_DOTENV_ALLOWED_KEYS` so a planted .env in an untrusted
     working directory can't inject arbitrary env vars.
     """
@@ -503,21 +490,29 @@ def _load_dotenv() -> None:
             continue
         restricted = env_file != skill_env
         loaded: list[str] = []
-        with env_file.open() as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                key, _, val = line.partition("=")
-                key = key.strip()
-                val = val.strip().strip("'\"")
-                if not key or key in os.environ:
-                    continue
-                if restricted and key not in _CWD_DOTENV_ALLOWED_KEYS:
-                    log.debug(f"Ignoring non-allowlisted key '{key}' from CWD .env")
-                    continue
-                os.environ[key] = val
-                loaded.append(key)
+        try:
+            lines = env_file.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError) as e:
+            print(f"WARNING: could not read {env_file}: {e}", file=sys.stderr)
+            continue
+        for line in lines:
+            line = line.strip().removeprefix("export ")
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            key = key.strip()
+            val = val.strip()
+            if val[:1] in ("'", '"'):
+                val = val[1:].split(val[0], 1)[0]
+            else:
+                val = val.split(" #", 1)[0].strip()
+            if not key or os.environ.get(key):
+                continue
+            if restricted and key not in _CWD_DOTENV_ALLOWED_KEYS:
+                log.debug(f"Ignoring non-allowlisted key '{key}' from CWD .env")
+                continue
+            os.environ[key] = val
+            loaded.append(key)
         if loaded:
             log.debug(f"Loaded {len(loaded)} key(s) from {env_file}: {', '.join(loaded)}")
 
@@ -525,29 +520,29 @@ def _load_dotenv() -> None:
 # Logger — configured in main() based on --debug / --verbose flags
 log = logging.getLogger("ai-image-creator")
 
-_load_dotenv()
 
+class Failure(Exception):
+    """A run, or one job of a batch, that cannot deliver its result.
 
-MIME_MAP = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-}
-
-
-def guess_mime(path: str) -> str:
-    """Guess MIME type from file extension.
-
-    Args:
-        path: File path string.
-
-    Returns:
-        MIME type string, defaults to 'image/png' for unknown extensions.
+    Attributes:
+        result: The failure JSON: error, error_type, retry_safe (asking again
+            costs nothing extra), maybe_billed (money may already be spent), and
+            http_status, retry_after, cost_usd or recovered when known.
+        try_direct: True when the direct API could succeed where the gateway failed.
+        code: Process exit code.
     """
-    ext = Path(path).suffix.lower()
-    return MIME_MAP.get(ext, "image/png")
+
+    def __init__(
+        self, message: str, error_type: str = "usage", *, retry_safe: bool = False,
+        maybe_billed: bool = False, try_direct: bool = False, code: int = 1, **extra: Any,
+    ) -> None:
+        super().__init__(message)
+        self.try_direct = try_direct
+        self.code = code
+        self.result: dict[str, Any] = {
+            "ok": False, "error": message, "error_type": error_type,
+            "retry_safe": retry_safe, "maybe_billed": maybe_billed, **extra,
+        }
 
 
 def guess_video_mime(path: str) -> str:
@@ -579,6 +574,8 @@ def resolve_model(model_arg: str | None, provider: str) -> tuple[str, list[str]]
     2. Keyword match (e.g. 'riverflow'): looks up MODEL_REGISTRY.
     3. Full model ID (e.g. 'sourceful/riverflow-v2.7-pro'): reverse-lookups
        registry for modalities, or defaults to ["image", "text"] if unknown.
+       OpenRouter IDs always contain "/", so any other unknown name is a typo
+       and fails here instead of upstream.
 
     Args:
         model_arg: The --model CLI value (keyword, full model ID, or None).
@@ -609,6 +606,11 @@ def resolve_model(model_arg: str | None, provider: str) -> tuple[str, list[str]]
             log.info(f"Matched full model ID to registry entry '{_kw}'")
             return model_arg, entry["modalities"]
 
+    if provider == "openrouter" and "/" not in model_arg:
+        close = difflib.get_close_matches(keyword, MODEL_REGISTRY, n=3, cutoff=0.5)
+        hint = f"Did you mean: {', '.join(close)}?" if close else "See --list-models."
+        raise Failure(f"unknown model '{model_arg}'. {hint}")
+
     # Unknown full model ID — default to multimodal (safest)
     log.info(f"Unknown model ID '{model_arg}', defaulting to multimodal modalities")
     return model_arg, ["image", "text"]
@@ -622,7 +624,7 @@ def registry_entry(model_id: str) -> dict[str, Any] | None:
 def resolve_video_model(model_arg: str | None) -> str:
     """Resolve a video-analysis model keyword/preset/full-ID to a model ID.
 
-    Accepts a registry keyword (e.g. 'mimo'), a preset alias
+    Accepts a registry keyword (e.g. 'minimax-m3'), a preset alias
     ('video-default' / 'video-cheap' / 'video-quality'), a full OpenRouter
     model ID (must contain '/'), or None (→ DEFAULT_VIDEO_MODEL).
 
@@ -657,11 +659,7 @@ def resolve_video_model(model_arg: str | None) -> str:
         return model_arg
 
     valid = ", ".join(list(VIDEO_MODEL_PRESETS) + list(VIDEO_MODEL_REGISTRY))
-    print(
-        f"ERROR: unknown video model '{model_arg}'. Valid keywords/presets: {valid}",
-        file=sys.stderr,
-    )
-    sys.exit(1)
+    raise Failure(f"unknown video model '{model_arg}'. Valid keywords/presets: {valid}")
 
 
 # ─────────────────────────────────────────────
@@ -689,12 +687,10 @@ def _contain_input_path(path_str: str, allow_external: bool) -> Path:
     """
     resolved = Path(path_str).resolve()
     if not allow_external and not _is_within_cwd(resolved):
-        print(
-            f"ERROR: Refusing to read '{path_str}' — resolves to {resolved}, "
-            f"outside the project tree. Pass --allow-external-input to override.",
-            file=sys.stderr,
+        raise Failure(
+            f"Refusing to read '{path_str}' — resolves to {resolved}, "
+            f"outside the project tree. Pass --allow-external-input to override."
         )
-        sys.exit(1)
     return resolved
 
 
@@ -703,145 +699,81 @@ def _contain_output_path(path_str: str, allow_external: bool) -> Path:
     ~/.zshrc) unless --allow-external-output is passed."""
     resolved = Path(path_str).resolve()
     if not allow_external and not _is_within_cwd(resolved):
-        print(
-            f"ERROR: Refusing to write '{path_str}' — resolves to {resolved}, "
-            f"outside the project tree. Pass --allow-external-output to override.",
-            file=sys.stderr,
+        raise Failure(
+            f"Refusing to write '{path_str}' — resolves to {resolved}, "
+            f"outside the project tree. Pass --allow-external-output to override."
         )
-        sys.exit(1)
     return resolved
 
 
-def parse_args() -> argparse.Namespace:
-    """Parse command-line arguments.
+class _Parser(argparse.ArgumentParser):
+    """ArgumentParser whose usage errors also end in one JSON line on stdout."""
 
-    Returns:
-        Namespace with output, prompt, prompt_file, provider, aspect_ratio,
-        image_size, model, list_models, debug, and verbose attributes.
-    """
-    parser = argparse.ArgumentParser(
-        description="Generate PNG images using AI (multiple models via OpenRouter/Google AI Studio)"
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        raise Failure(message, code=2)
+
+
+HELP_EPILOG = """
+One image, prompt on stdin:
+  generate-image.py -o out.png -a 16:9 -s 2K --preview --prompt-file - <<'EOF'
+  PROMPT TEXT
+  EOF
+
+Several images: checked first, then 4 at a time, one JSON line each and a summary:
+  generate-image.py --preview --batch - <<'EOF'
+  {"defaults": {"model": "muse", "aspect_ratio": "16:9", "ref": ["key.png"], "prompt_prefix": "shared text"},
+   "jobs": [{"output": "a.png", "prompt": "..."}, {"output": "b.png", "prompt": "..."}]}
+  EOF
+  Job keys: output, prompt or prompt_file, prompt_prefix, model, aspect_ratio, image_size,
+  quality, ref (list), transparent, provider. A job's value replaces the default; null removes it.
+
+Paths must be inside the current directory unless an --allow-external-* flag is given.
+stdout holds JSON only: {"ok": true, "output", "width", "height", "cost_usd", "warnings", ...} or
+{"ok": false, "error", "error_type", "retry_safe", "maybe_billed"}, plus "recovered" when a
+paid image was kept unprocessed. Ask the user before repeating a run that may have been billed.
+"""
+
+
+def parse_args() -> argparse.Namespace:
+    """Parse command-line arguments."""
+    parser = _Parser(
+        description="Generate, edit and analyze images through OpenRouter or Google AI Studio.",
+        epilog=HELP_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument(
-        "--allow-external-input", action="store_true",
-        help="Allow reading reference/video inputs from outside the project tree",
-    )
-    parser.add_argument(
-        "--allow-external-output", action="store_true",
-        help="Allow writing --output to a path outside the project tree",
-    )
-    parser.add_argument(
-        "-o", "--output", required=False, default=None, help="Output PNG file path (required unless --list-models)"
-    )
-    parser.add_argument(
-        "-p", "--prompt", default=None, help="Inline prompt text (alternative to --prompt-file)"
-    )
-    parser.add_argument(
-        "--prompt-file",
-        default=None,
-        help="Path to prompt text file (default: ../tmp/prompt.txt relative to script)",
-    )
-    parser.add_argument(
-        "--provider",
-        choices=["openrouter", "google"],
-        default="openrouter",
-        help="API provider (default: openrouter)",
-    )
-    parser.add_argument(
-        "-a", "--aspect-ratio",
-        default=None,
-        help="Aspect ratio for image (OpenRouter only): 1:1, 16:9, 9:16, 3:2, 2:3, etc.",
-    )
-    parser.add_argument(
-        "-s", "--image-size",
-        default=None,
-        help="Image resolution (OpenRouter only): 1K, 2K, 4K. Images-API models take "
-             "only their own sizes, some of them others such as 1.5K (see --list-models). "
-             "0.5K is accepted only on the Gemini 3.1 Flash preview build "
-             "(-m google/gemini-3.1-flash-image-preview-20260226).",
-    )
-    parser.add_argument(
-        "-m", "--model",
-        default=None,
-        help=f"Model keyword ({', '.join(MODEL_REGISTRY)}) or full model ID",
-    )
-    parser.add_argument(
-        "-r", "--ref",
-        action="append",
-        default=None,
-        help="Reference image file(s) for editing/style transfer (repeatable; multimodal chat "
-             "models, or Images-API models within their reference limit — see --list-models)",
-    )
-    parser.add_argument(
-        "--quality",
-        default=None,
-        help="Quality tier for Images-API models that support it "
-             "(gpt-sunburst/gpt-flare and their -2.6 versions: auto|low|medium|high|xhigh|max; "
-             "flux3.1: low|high; grok: low|medium)",
-    )
-    parser.add_argument(
-        "--analyze",
-        action="store_true",
-        help="Analyze/describe a reference image instead of generating one. "
-             "Requires -r. Returns text description (no image output).",
-    )
-    parser.add_argument(
-        "--analyze-video",
-        action="store_true",
-        help="Analyze/describe a video (OpenRouter video-input models) instead of "
-             "generating an image. Pass the video via -r (a local file path or a "
-             "URL, e.g. YouTube). Choose a model with -m (see --list-models for "
-             "video keywords/presets; default: gemini3.5-flash). Returns text (no image).",
-    )
-    parser.add_argument(
-        "--prose",
-        action="store_true",
-        help="(--analyze-video only) Return a free-text prose description instead of "
-             "the default structured JSON (json_schema). All video models support JSON.",
-    )
-    parser.add_argument(
-        "--contact-sheet",
-        default=None,
-        metavar="PATH",
-        help="(--analyze-video, local file only) Also extract evenly-spaced keyframes "
-             "with ffmpeg and save a tiled contact-sheet image to PATH — a human "
-             "ground-truth reference for the analysis. Skipped (with a warning) for "
-             "URL/YouTube sources or if ffmpeg is unavailable.",
-    )
-    parser.add_argument(
-        "--verify",
-        action="store_true",
-        help="(--analyze-video, local file only) Run a second pass that checks the "
-             "analysis against extracted still frames (no video re-sent) and classifies "
-             "each claim supported/contradicted/not_visible. Adds a `verification` "
-             "object to the JSON output. Costs one extra model call.",
-    )
-    parser.add_argument(
-        "-t", "--transparent",
-        action="store_true",
-        help="Generate with transparent background (requires ffmpeg + imagemagick, except "
-             "models marked 'native -t' in --list-models)",
-    )
-    parser.add_argument(
-        "--costs",
-        action="store_true",
-        help="Display cost/generation history for this project and exit",
-    )
-    parser.add_argument(
-        "--list-models",
-        action="store_true",
-        help="List available model keywords and exit",
-    )
-    parser.add_argument(
-        "--debug",
-        action="store_true",
-        help="Enable debug logging (shows full request/response details, masked keys)",
-    )
-    parser.add_argument(
-        "--verbose",
-        action="store_true",
-        help="Enable verbose logging (more detail than default, less than debug)",
-    )
+    add = parser.add_argument
+    add("-o", "--output", help="Output image path; the extension (.png .jpg .webp) sets the format")
+    add("--prompt-file", metavar="FILE", help="Prompt text file, or - for stdin")
+    add("-p", "--prompt", help="Inline prompt text")
+    add("-m", "--model", help="Model keyword (see --list-models) or full model ID")
+    add("-a", "--aspect-ratio", help="1:1, 16:9, 9:16, 3:2, 2:3, 4:3, 3:4, 4:5, 5:4, 21:9; some models take more")
+    add("-s", "--image-size", help="1K, 2K or 4K; some models take fewer, more or none")
+    add("-r", "--ref", action="append", metavar="FILE",
+        help="Reference image for editing or style, repeatable; the source for --analyze and --analyze-video")
+    add("-t", "--transparent", action="store_true",
+        help="Transparent background: real alpha on models marked 'alpha' in --list-models, "
+             "else a green screen that needs ffmpeg and ImageMagick")
+    add("--quality", help="Quality tier of the models that have one, such as low or high")
+    add("--provider", choices=["openrouter", "google"], default="openrouter", help="API provider (default: openrouter)")
+    add("--preview", action="store_true",
+        help=f"Also save a {PREVIEW_PIXELS}px JPEG copy for a cheap look; with --batch, one contact sheet")
+    add("--batch", metavar="FILE", help="Run a JSON file of jobs, or - for stdin (see below)")
+    add("--jobs", type=int, default=4, metavar="N", help="Parallel jobs for --batch, 1 to 8 (default: 4)")
+    add("--dry-run", action="store_true", help="Check everything and print the request settings; send nothing")
+    add("--analyze", action="store_true", help="Describe the -r image(s), or answer -p about them; no image is made")
+    add("--analyze-video", action="store_true",
+        help=f"Describe the -r video (file or URL) as JSON (default model: {DEFAULT_VIDEO_MODEL})")
+    add("--prose", action="store_true", help="(--analyze-video) Free text instead of JSON")
+    add("--contact-sheet", metavar="PATH", help="(--analyze-video, local file) Save evenly spaced frames as one image")
+    add("--verify", action="store_true",
+        help="(--analyze-video, local file) Second model call that checks the analysis against still frames")
+    add("--list-models", nargs="?", const="image", metavar="KEYWORD|video",
+        help="List the image models, one model in detail, or the video analysis models")
+    add("--costs", action="store_true", help="Show this project's generation history and spend")
+    add("--allow-external-input", action="store_true", help="Allow reading files outside the current directory")
+    add("--allow-external-output", action="store_true", help="Allow writing files outside the current directory")
+    add("--verbose", action="store_true", help="More progress detail")
+    add("--debug", action="store_true", help="Full request detail, with keys masked")
     return parser.parse_args()
 
 
@@ -863,47 +795,42 @@ def setup_logging(debug: bool = False, verbose: bool = False) -> None:
 
 
 def resolve_prompt(args: argparse.Namespace) -> str:
-    """Resolve prompt text from --prompt, --prompt-file, or default path.
+    """Resolve prompt text from --prompt, or --prompt-file (`-` reads stdin).
 
-    Priority: --prompt (inline) > --prompt-file > default tmp/prompt.txt.
+    There is no implicit default: a prompt left over from an earlier run must
+    never be generated, and billed, by mistake.
 
     Args:
         args: Parsed CLI arguments.
 
     Returns:
         The prompt text string.
-
-    Raises:
-        SystemExit: If prompt file is missing or empty.
     """
-    if args.prompt:
-        log.debug("Using inline --prompt argument")
-        return args.prompt
-
-    if args.prompt_file:
+    if args.prompt is not None:
+        source, text = "--prompt", args.prompt
+    elif args.prompt_file == "-":
+        if sys.stdin.isatty():
+            raise Failure("--prompt-file - reads the prompt from stdin, but nothing is piped in")
+        source, text = "stdin", sys.stdin.read()
+    elif args.prompt_file:
         # Same containment as -r / --analyze-video inputs: the file contents go
         # verbatim into the outbound request body.
         prompt_path = _contain_input_path(args.prompt_file, _ALLOW_EXTERNAL_INPUT)
-        log.debug(f"Using --prompt-file: {prompt_path}")
+        source = f"prompt file {prompt_path}"
+        try:
+            text = prompt_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            raise Failure(f"Cannot read {source}: {e}")
     else:
-        prompt_path = Path(__file__).parent.parent / "tmp" / "prompt.txt"
-        log.debug(f"Using default prompt file: {prompt_path}")
+        raise Failure("No prompt given. Pass --prompt-file - with the text on stdin, --prompt-file FILE, or --prompt 'text'.")
 
-    if not prompt_path.exists():
-        print(f"ERROR: Prompt file not found: {prompt_path}", file=sys.stderr)
-        print(
-            "Either pass --prompt 'text' or write prompt to the file first.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-    text = prompt_path.read_text(encoding="utf-8").strip()
+    text = text.strip()
     if not text:
-        print(f"ERROR: Prompt file is empty: {prompt_path}", file=sys.stderr)
-        sys.exit(1)
-
-    log.debug(f"Prompt length: {len(text)} chars")
-    log.debug(f"Prompt preview: {text[:200]}{'...' if len(text) > 200 else ''}")
+        raise Failure(f"The prompt is empty ({source})")
+    prefix = getattr(args, "prompt_prefix", None)
+    if prefix:
+        text = f"{prefix.strip()}\n\n{text}"
+    log.debug(f"Prompt from {source}: {len(text)} chars: {text[:200]}")
     return text
 
 
@@ -949,25 +876,13 @@ def detect_mode(provider: str) -> tuple[str, dict[str, str]]:
         log.info("Mode: direct (gateway env vars not fully set)")
         return "direct", {"direct_key": direct_key}
     else:
-        print("ERROR: No API credentials configured.", file=sys.stderr)
-        print("", file=sys.stderr)
-        print("For CF AI Gateway BYOK (preferred), set:", file=sys.stderr)
-        print(f"  export {ENV_CF_ACCOUNT_ID}=your-account-id", file=sys.stderr)
-        print(f"  export {ENV_CF_GATEWAY_ID}=your-gateway-name", file=sys.stderr)
-        print(f"  export {ENV_CF_TOKEN}=your-gateway-auth-token", file=sys.stderr)
-        print("", file=sys.stderr)
-        if provider == "openrouter":
-            print("For direct OpenRouter access, set:", file=sys.stderr)
-            print(f"  export {ENV_OPENROUTER_KEY}=sk-or-...", file=sys.stderr)
-        else:
-            print("For direct Google AI Studio access, set:", file=sys.stderr)
-            print(f"  export {ENV_GEMINI_KEY}=AI...", file=sys.stderr)
-        print("", file=sys.stderr)
-        print(
-            "See references/setup-guide.md for full setup instructions.",
-            file=sys.stderr,
+        key_var = ENV_OPENROUTER_KEY if provider == "openrouter" else ENV_GEMINI_KEY
+        raise Failure(
+            f"No API credentials configured. Set {key_var}, or all three of {ENV_CF_ACCOUNT_ID}, "
+            f"{ENV_CF_GATEWAY_ID} and {ENV_CF_TOKEN} for Cloudflare AI Gateway BYOK. "
+            f"See references/setup-guide.md.",
+            "credentials",
         )
-        sys.exit(1)
 
 
 def build_gateway_url(
@@ -994,7 +909,6 @@ def build_gateway_url(
         # "google/" prefix so we don't emit .../models/google/<model>:generateContent.
         model_path = model.removeprefix("google/")
         url = f"{base}/google-ai-studio/v1beta/models/{model_path}:generateContent"
-    log.debug(f"Built gateway URL: {url}")
     return url
 
 
@@ -1017,7 +931,6 @@ def build_direct_url(provider: str, model: str, images_api: bool = False) -> str
         # Google's native API also wants the bare model id (no "google/" prefix).
         model_path = model.removeprefix("google/")
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_path}:generateContent"
-    log.debug(f"Built direct URL: {url}")
     return url
 
 
@@ -1039,6 +952,10 @@ def build_headers(provider: str, mode: str, config: dict[str, str]) -> dict[str,
 
     if mode == "gateway":
         headers["cf-aig-authorization"] = f"Bearer {config['cf_token']}"
+        # Asking again for the same image must give a new one, not a cached copy.
+        headers["cf-aig-skip-cache"] = "true"
+        # A gateway set to retry by itself could pay for the same image up to five times.
+        headers["cf-aig-max-attempts"] = "1"
         if provider == "google":
             headers["cf-aig-byok-alias"] = os.environ.get(ENV_CF_BYOK_ALIAS, "aistudio").strip() or "aistudio"
         else:  # openrouter
@@ -1055,16 +972,27 @@ def build_headers(provider: str, mode: str, config: dict[str, str]) -> dict[str,
         else:
             headers["x-goog-api-key"] = config["direct_key"]
 
+    for name, value in headers.items():
+        if not (value.isascii() and value.isprintable()):
+            raise Failure(f"The value sent as {name} holds a character that a key cannot have, such as a curly quote. Paste the key again.", "credentials")
+
     # Log headers with masked sensitive values
     safe_headers = {}
     for k, v in headers.items():
         if k.lower() in ("authorization", "cf-aig-authorization", "x-goog-api-key"):
-            safe_headers[k] = f"{v[:12]}...{mask_key(v)}"
+            safe_headers[k] = mask_key(v)
         else:
             safe_headers[k] = v
     log.debug(f"Request headers: {json.dumps(safe_headers, indent=2)}")
 
     return headers
+
+
+@lru_cache(maxsize=None)
+def _image_part(image: EncodedImage) -> dict[str, Any]:
+    """One OpenRouter image_url content part, shared by the jobs of a batch."""
+    mime, b64 = image
+    return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
 
 
 def build_request_body(
@@ -1074,9 +1002,9 @@ def build_request_body(
     aspect_ratio: str | None = None,
     image_size: str | None = None,
     modalities: list[str] | None = None,
-    ref_images: list[str] | None = None,
+    refs: Sequence[EncodedImage] = (),
     video_source: str | None = None,
-    analysis_images: list[str] | None = None,
+    analysis_images: Sequence[EncodedImage] = (),
     json_schema: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build JSON request body for the given provider.
@@ -1085,17 +1013,17 @@ def build_request_body(
         provider: 'openrouter' or 'google'.
         model: Model ID string.
         prompt: The image generation prompt text.
-        aspect_ratio: Optional aspect ratio (OpenRouter only), e.g. '16:9'.
-        image_size: Optional image size (OpenRouter only), e.g. '2K'.
+        aspect_ratio: Optional aspect ratio, e.g. '16:9'.
+        image_size: Optional image size, e.g. '2K'.
         modalities: Output modalities list, e.g. ['image'] for image-only models
             or ['image', 'text'] for multimodal models. Defaults to ['image', 'text']
             if not specified. Only used for OpenRouter provider.
-        ref_images: Optional list of file paths to reference images for
-            editing/style transfer. Only supported by multimodal models.
+        refs: Optional encoded reference images for editing/style transfer.
+            Only supported by multimodal models.
         video_source: Optional video file path or URL for video analysis
             (OpenRouter only). When set, builds a text + video_url request and
-            takes precedence over ref_images.
-        analysis_images: Optional list of still-image paths for a text-out
+            takes precedence over refs.
+        analysis_images: Optional list of encoded still images for a text-out
             analysis request (OpenRouter only), e.g. the --verify pass (contact
             sheet + keyframes). Builds text + image_url parts with no output
             modalities; honors json_schema. Used only when video_source is unset.
@@ -1106,8 +1034,6 @@ def build_request_body(
     Returns:
         Dict suitable for JSON serialization as request body.
     """
-    refs = ref_images or []
-
     if provider == "openrouter" and video_source:
         # Video-analysis request: text prompt + a single video_url content part.
         # The url accepts a public/YouTube URL directly, or a base64 data URL
@@ -1139,10 +1065,6 @@ def build_request_body(
             body["response_format"] = {"type": "json_schema", "json_schema": json_schema}
             body["provider"] = {"require_parameters": True}
             log.info("Structured JSON mode: response_format json_schema (strict)")
-        # Guard the serialization: a base64 video body is large, and an unguarded
-        # f-string would json.dumps() the whole payload even at non-debug levels.
-        if log.isEnabledFor(logging.DEBUG):
-            log.debug(f"Request body size: {len(json.dumps(body))} bytes")
         return body
 
     if provider == "openrouter" and analysis_images:
@@ -1150,14 +1072,7 @@ def build_request_body(
         # chat completion — no `modalities` (that is the image-generation
         # output-modality extension). Honors json_schema for strict output.
         content_parts: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
-        for img_path in analysis_images:
-            b64 = base64.b64encode(Path(img_path).read_bytes()).decode()
-            mime = guess_mime(img_path)
-            content_parts.append({
-                "type": "image_url",
-                "image_url": {"url": f"data:{mime};base64,{b64}"},
-            })
-            log.info(f"Analysis image: {img_path} ({mime}, {len(b64)} base64 chars)")
+        content_parts += [_image_part(image) for image in analysis_images]
         body = {
             "model": model,
             "messages": [{"role": "user", "content": content_parts}],
@@ -1166,22 +1081,13 @@ def build_request_body(
             body["response_format"] = {"type": "json_schema", "json_schema": json_schema}
             body["provider"] = {"require_parameters": True}
             log.info("Structured JSON mode (verify): response_format json_schema (strict)")
-        if log.isEnabledFor(logging.DEBUG):
-            log.debug(f"Request body size: {len(json.dumps(body))} bytes")
         return body
 
     if provider == "openrouter":
         if refs:
             # Multimodal content array: text + image_url parts
             content_parts: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
-            for ref_path in refs:
-                b64 = base64.b64encode(Path(ref_path).read_bytes()).decode()
-                mime = guess_mime(ref_path)
-                content_parts.append({
-                    "type": "image_url",
-                    "image_url": {"url": f"data:{mime};base64,{b64}"},
-                })
-                log.info(f"Reference image: {ref_path} ({mime}, {len(b64)} base64 chars)")
+            content_parts += [_image_part(ref) for ref in refs]
             body: dict[str, Any] = {
                 "model": model,
                 "messages": [{"role": "user", "content": content_parts}],
@@ -1204,20 +1110,11 @@ def build_request_body(
     else:
         # Google AI Studio
         parts: list[dict[str, Any]] = [{"text": prompt}]
-        for ref_path in refs:
-            b64 = base64.b64encode(Path(ref_path).read_bytes()).decode()
-            mime = guess_mime(ref_path)
-            parts.append({"inline_data": {"mime_type": mime, "data": b64}})
-            log.info(f"Reference image: {ref_path} ({mime}, {len(b64)} base64 chars)")
+        parts += [{"inline_data": {"mime_type": mime, "data": b64}} for mime, b64 in refs]
         body = {"contents": [{"parts": parts}]}
-
-    log.debug(f"Request body size: {len(json.dumps(body))} bytes")
-    # Log body without the full prompt or base64 data (can be very long)
-    body_preview = json.dumps(body)
-    if len(body_preview) > 500:
-        log.debug(f"Request body (truncated): {body_preview[:500]}...")
-    else:
-        log.debug(f"Request body: {body_preview}")
+        google_config = {k: v for k, v in (("aspectRatio", aspect_ratio), ("imageSize", image_size)) if v}
+        if google_config:
+            body["generationConfig"] = {"imageConfig": google_config}
 
     return body
 
@@ -1230,7 +1127,7 @@ def build_images_request_body(
     quality: str | None = None,
     background: str | None = None,
     output_format: str | None = None,
-    ref_images: list[str] | None = None,
+    refs: Sequence[EncodedImage] = (),
 ) -> dict[str, Any]:
     """Build a JSON body for OpenRouter's dedicated /v1/images endpoint.
 
@@ -1246,7 +1143,7 @@ def build_images_request_body(
         quality: Optional quality tier, e.g. 'high'.
         background: Optional background mode, e.g. 'transparent'.
         output_format: Optional native format, e.g. 'png'; the provider picks when omitted.
-        ref_images: Optional list of reference image file paths.
+        refs: Optional encoded reference images.
 
     Returns:
         Dict suitable for JSON serialization as request body.
@@ -1262,382 +1159,273 @@ def build_images_request_body(
         body["background"] = background
     if output_format:
         body["output_format"] = output_format
-    if ref_images:
-        refs: list[dict[str, Any]] = []
-        for ref_path in ref_images:
-            b64 = base64.b64encode(Path(ref_path).read_bytes()).decode()
-            mime = guess_mime(ref_path)
-            refs.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
-            log.info(f"Reference image: {ref_path} ({mime}, {len(b64)} base64 chars)")
-        body["input_references"] = refs
-
-    if log.isEnabledFor(logging.DEBUG):
-        body_preview = json.dumps(body)
-        log.debug(f"Request body size: {len(body_preview)} bytes")
-        log.debug(f"Request body (truncated): {body_preview[:500]}")
+    if refs:
+        body["input_references"] = [_image_part(ref) for ref in refs]
     return body
 
 
+# One job never runs longer than this, however many attempts and routes it uses.
+JOB_DEADLINE_SECONDS = 540
+REQUEST_TIMEOUT_SECONDS = 300
+MAX_ATTEMPTS = 3
+MAX_RETRY_WAIT_SECONDS = 60.0
+# The slowest model needs almost 3 minutes. A request that starts with less time
+# left would be cut off, and billed.
+MIN_REQUEST_SECONDS = 180
+# Set by Ctrl-C or SIGTERM: send nothing new.
+_STOP = threading.Event()
+
+
+# Cloudflare's own refusals by Guardrails (2016 prompt, 2017 reply) and DLP (2029
+# prompt, 2030 reply): True when the model had already answered, so it is billed.
+# Going direct would sidestep a policy that the gateway's owner chose.
+_GATEWAY_POLICY_CODES = {"2016": False, "2017": True, "2029": False, "2030": True}
+
+
+def _http_failure(e: urllib.error.HTTPError, gateway: bool) -> Failure:
+    """Turn an HTTP error status into a Failure that says what may be done next."""
+    try:
+        text = e.read().decode("utf-8", errors="replace")
+    except (OSError, http.client.HTTPException):
+        text = ""
+    try:
+        api_error = json.loads(text).get("error")
+    except (ValueError, AttributeError):
+        api_error = None
+    # OpenRouter and Google send `error` as an object. Cloudflare's own errors
+    # carry a list there, or are not JSON, so those come from the gateway itself.
+    from_gateway = gateway and not isinstance(api_error, dict)
+    detail = text.strip()[:400]
+    code = re.search(r'"code"\s*:\s*"?(\d+)', text) if gateway else None
+    policy = code is not None and code.group(1) in _GATEWAY_POLICY_CODES
+    provider = ""
+    if isinstance(api_error, dict):
+        detail = str(api_error.get("message") or detail)[:400]
+        meta = api_error.get("metadata")
+        if isinstance(meta, dict):
+            provider = f" [provider {meta.get('provider_name', '?')}: {str(meta.get('raw') or meta.get('reasons') or '')[:300]}]"
+    # Cloudflare diagnostics (cf-aig-*, CF-RAY) make a gateway auth or guardrail
+    # failure debuggable without a second run.
+    cf = {k: v for k, v in (e.headers or {}).items() if k.lower().startswith("cf-aig-") or k.lower() == "cf-ray"}
+    message = f"HTTP {e.code}: {e.reason}: {detail}{provider}" + (f" (Cloudflare: {json.dumps(cf)})" if cf else "")
+    if e.code == 401:
+        message += (
+            f" — check {ENV_CF_TOKEN if from_gateway else ENV_OPENROUTER_KEY + ' / ' + ENV_GEMINI_KEY}; "
+            f"a value set in your agent's settings overrides the shell and .env"
+        )
+    extra: dict[str, Any] = {"http_status": e.code}
+    try:
+        extra["retry_after"] = float((e.headers or {}).get("Retry-After") or "")
+    except ValueError:
+        pass
+    kind = {401: "credentials", 402: "credits", 403: "refused", 413: "too_large", 429: "rate_limit"}.get(
+        e.code, "server" if e.code >= 500 else "rejected")
+    # An OpenRouter 502 or 503 says that this job failed or found no provider.
+    # Any other timeout or 5xx may hide a job that still runs and will be billed.
+    refused = e.code == 429 or (e.code in (502, 503) and isinstance(api_error, dict))
+    if policy:
+        kind = "refused"
+    return Failure(
+        message, kind,
+        retry_safe=refused and not policy,
+        maybe_billed=_GATEWAY_POLICY_CODES[code.group(1)] if policy else (e.code >= 500 or e.code == 408) and not refused,
+        # Only where the gateway itself is the problem. Its 400 can follow a finished, paid reply.
+        try_direct=not policy and (e.code == 401 and gateway or e.code in (403, 404, 429) and from_gateway),
+        **extra,
+    )
+
+
 def make_request(
-    url: str,
-    headers: dict[str, str],
-    body: dict[str, Any],
-    timeout: int = 300,
+    url: str, headers: dict[str, str], data: bytes, deadline: float, timeout: float = REQUEST_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
-    """Make HTTP POST request and return parsed JSON response.
+    """POST data and return the parsed JSON reply.
+
+    Repeats only what cannot have been billed: failures before the request was
+    fully sent, and 429/502/503 refusals. A timeout or a connection lost after
+    sending is never repeated, because a chat model keeps working, and billing,
+    after the client has gone.
 
     Args:
         url: Full API endpoint URL.
         headers: HTTP headers dict.
-        body: Request body dict (will be JSON-serialized).
-        timeout: Request timeout in seconds (default: 300).
-
-    Returns:
-        Parsed JSON response as a dict.
+        data: JSON request body.
+        deadline: time.monotonic() value after which nothing new is started.
+        timeout: Limit for one attempt, in seconds.
 
     Raises:
-        RuntimeError: On HTTP errors, connection errors, or timeouts.
+        Failure: When there is no usable reply.
+    """
+    gateway = url.startswith("https://gateway.ai.cloudflare.com/")
+    # OpenRouter does not charge for an image that never reached the client. That
+    # covers neither chat models nor the gateway, which may have received it for us.
+    lost_is_free = url == "https://openrouter.ai/api/v1/images"
+    log.debug(f"POST {url} ({len(data)} bytes)")
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        raw: bytes | None = None
+        try:
+            request = urllib.request.Request(url, data=data, method="POST")
+            for name, value in headers.items():
+                request.add_unredirected_header(name, value)  # a redirect must not carry the key to another host
+            with urllib.request.urlopen(request, timeout=min(timeout, deadline - time.monotonic())) as resp:
+                raw = b""
+                # The timeout restarts with every packet, so check the deadline here too.
+                while chunk := resp.read1(1 << 20):
+                    raw += chunk
+                    if time.monotonic() > deadline and not raw.rstrip().endswith(b"}"):  # a finished reply is paid for
+                        raise TimeoutError("the reply took too long")
+            reply = json.loads(raw)
+            if not isinstance(reply, dict):
+                raise ValueError(f"expected an object, got {type(reply).__name__}")
+            return reply
+        except urllib.error.HTTPError as e:
+            failure = _http_failure(e, gateway)
+        except urllib.error.URLError as e:
+            # Raised while connecting or sending, so the request never arrived whole.
+            permanent = isinstance(e.reason, ssl.SSLCertVerificationError) or "Tunnel connection failed" in str(e.reason)
+            failure = Failure(
+                f"Connection error: {e.reason}. Nothing was sent; a sandbox or proxy may be blocking {request.host}.", "network",
+                retry_safe=not permanent, try_direct=gateway,
+            )
+        except (ValueError, http.client.InvalidURL) as e:
+            if raw is None:
+                raise Failure(f"The request could not be built ({e}). Check the AI_IMG_CREATOR_* values.", "credentials") from e
+            failure = Failure(
+                f"The reply is not valid JSON ({e}): {raw[:200]!r}", "bad_reply", maybe_billed=True)
+        except (OSError, http.client.HTTPException) as e:
+            failure = Failure(
+                f"No complete reply after sending the request ({type(e).__name__}: {e}). " + (
+                    "OpenRouter does not bill images that were not delivered." if lost_is_free else
+                    "The provider may still finish the job and bill it: check your OpenRouter activity before repeating."),
+                "lost_reply", maybe_billed=not lost_is_free, retry_safe=lost_is_free,
+            )
+        if failure.result["error_type"] == "lost_reply":
+            raise failure  # it took minutes; repeating it is the caller's choice
+        wait = max(2.0 * 2 ** (attempt - 1), failure.result.get("retry_after") or 0.0)
+        if (
+            not failure.result["retry_safe"] or attempt == MAX_ATTEMPTS
+            or wait > MAX_RETRY_WAIT_SECONDS or time.monotonic() + wait > deadline - MIN_REQUEST_SECONDS
+        ):
+            raise failure
+        log.warning(f"{failure} — attempt {attempt}/{MAX_ATTEMPTS}, retrying in {wait:.0f}s")
+        if _STOP.wait(wait):
+            raise failure
+    raise AssertionError("unreachable: the last attempt returns or raises")
+
+
+Route = tuple[str, str, dict[str, str]]  # (mode, url, headers)
+
+
+def post_json(routes: list[Route], body: dict[str, Any]) -> tuple[dict[str, Any], Route]:
+    """Send body over the first route, moving on only when the next one can help.
+
+    Returns:
+        Tuple of (reply, route that answered).
     """
     data = json.dumps(body).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-
-    log.debug(f"Sending POST to {url} ({len(data)} bytes, timeout={timeout}s)")
-    start_time = time.time()
-
-    # Retry transient failures (HTTP 429/5xx, connection reset, timeout) with
-    # exponential backoff. OpenRouter documents 429/5xx as retryable; the outer
-    # gateway->direct fallback in main() separately covers gateway-specific errors.
-    _RETRIABLE_STATUS = {429, 500, 502, 503, 504}
-    _MAX_RETRIES = 3
-    _BASE_BACKOFF = 2.0
-
-    def _backoff_delay(attempt: int) -> float:
-        return min(_BASE_BACKOFF * (2 ** (attempt - 1)), 30.0)
-
-    for attempt in range(1, _MAX_RETRIES + 2):  # 1 initial attempt + up to 3 retries
+    deadline = time.monotonic() + JOB_DEADLINE_SECONDS
+    for i, route in enumerate(routes):
+        mode, url, headers = route
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                elapsed = time.time() - start_time
-                response_data = resp.read().decode("utf-8")
-                log.info(f"Response received: HTTP {resp.status} in {elapsed:.1f}s ({len(response_data)} bytes)")
-                log.debug(f"Response headers: {dict(resp.headers)}")
-
-                parsed = json.loads(response_data)
-
-                # Log response structure (without huge base64 data)
-                log.debug(f"Response top-level keys: {list(parsed.keys())}")
-                if "choices" in parsed:
-                    for i, choice in enumerate(parsed["choices"]):
-                        msg = choice.get("message", {})
-                        log.debug(f"  choices[{i}].message keys: {list(msg.keys())}")
-                        if "images" in msg:
-                            log.debug(f"  choices[{i}].message.images count: {len(msg['images'])}")
-                        if "content" in msg:
-                            log.debug(f"  choices[{i}].message.content: {str(msg['content'])[:200]}")
-                if "candidates" in parsed:
-                    for i, cand in enumerate(parsed["candidates"]):
-                        parts = cand.get("content", {}).get("parts", [])
-                        log.debug(f"  candidates[{i}].content.parts count: {len(parts)}")
-                        for j, part in enumerate(parts):
-                            ptype = "inlineData" if "inlineData" in part else "text" if "text" in part else "unknown"
-                            if ptype == "inlineData":
-                                mime = part["inlineData"].get("mimeType", "?")
-                                dlen = len(part["inlineData"].get("data", ""))
-                                log.debug(f"    part[{j}]: inlineData ({mime}, {dlen} base64 chars)")
-                            elif ptype == "text":
-                                log.debug(f"    part[{j}]: text ({len(part['text'])} chars): {part['text'][:100]}")
-
-                return parsed
-        except urllib.error.HTTPError as e:
-            elapsed = time.time() - start_time
-            error_body = ""
-            try:
-                error_body = e.read().decode("utf-8")
-            except Exception:
-                pass
-            log.debug(f"HTTP error after {elapsed:.1f}s: {e.code} {e.reason}")
-            log.debug(f"Error response headers: {dict(e.headers) if hasattr(e, 'headers') else 'N/A'}")
-            log.debug(f"Error response body: {error_body[:1000]}")
-            # Surface Cloudflare AI Gateway diagnostics (cf-aig-* + CF-RAY) in the error
-            # itself, so an auth/guardrail failure (e.g. 2009 Unauthorized) is debuggable
-            # without re-running under --debug.
-            cf_diag = ""
-            if hasattr(e, "headers") and e.headers:
-                cf_hdrs = {
-                    k: v for k, v in e.headers.items()
-                    if k.lower().startswith("cf-aig-") or k.lower() == "cf-ray"
-                }
-                if cf_hdrs:
-                    cf_diag = f"\nCloudflare: {json.dumps(cf_hdrs)}"
-            err = RuntimeError(
-                f"HTTP {e.code}: {e.reason}\n{error_body}{cf_diag}"
-            )
-            if e.code in _RETRIABLE_STATUS and attempt <= _MAX_RETRIES:
-                delay = _backoff_delay(attempt)
-                # Honor Retry-After on 429 when the upstream provides it.
-                if e.code == 429 and hasattr(e, "headers") and e.headers:
-                    retry_after = e.headers.get("Retry-After")
-                    if retry_after:
-                        try:
-                            delay = max(delay, float(retry_after))
-                        except ValueError:
-                            pass
-                log.warning(
-                    f"HTTP {e.code} on attempt {attempt}/{_MAX_RETRIES + 1}; "
-                    f"retrying in {delay:.1f}s"
-                )
-                time.sleep(delay)
-                continue
-            raise err from e
-        except urllib.error.URLError as e:
-            elapsed = time.time() - start_time
-            log.debug(f"URL error after {elapsed:.1f}s: {e.reason}")
-            err = RuntimeError(f"Connection error: {e.reason}")
-            if attempt <= _MAX_RETRIES:
-                delay = _backoff_delay(attempt)
-                log.warning(
-                    f"Connection error on attempt {attempt}/{_MAX_RETRIES + 1}: "
-                    f"{e.reason}; retrying in {delay:.1f}s"
-                )
-                time.sleep(delay)
-                continue
-            raise err from e
-        except TimeoutError:
-            elapsed = time.time() - start_time
-            log.debug(f"Request timed out after {elapsed:.1f}s (limit: {timeout}s)")
-            err = RuntimeError(f"Request timed out after {timeout}s")
-            if attempt <= _MAX_RETRIES:
-                delay = _backoff_delay(attempt)
-                log.warning(
-                    f"Timeout on attempt {attempt}/{_MAX_RETRIES + 1}; retrying in {delay:.1f}s"
-                )
-                time.sleep(delay)
-                continue
-            raise err
-    # Unreachable: every loop iteration either returns or raises.
-    raise RuntimeError("make_request: retries exhausted")
+            return make_request(url, headers, data, deadline), route
+        except Failure as e:
+            if i + 1 == len(routes) or not e.try_direct or _STOP.is_set() or time.monotonic() > deadline - MIN_REQUEST_SECONDS:
+                raise
+            print(f"{mode.capitalize()} request failed: {e}\nFalling back to the direct API...", file=sys.stderr)
+    raise AssertionError("unreachable: routes is never empty")
 
 
-def extract_image_openrouter(response: dict) -> tuple[bytes, str]:
-    """Extract base64 image data from OpenRouter response.
+def _first(items: Any) -> dict[str, Any]:
+    """First element of a list when it is an object, else an empty dict."""
+    return items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else {}
+
+
+def _content_text(content: Any) -> str:
+    """Text of a chat message, whose content is a string, a list of parts, or null."""
+    if isinstance(content, list):
+        return "".join(p.get("text") or "" for p in content if isinstance(p, dict) and p.get("type") == "text")
+    return content if isinstance(content, str) else ""
+
+
+def _failure_reason(reply: dict[str, Any], text: str = "") -> str:
+    """Best explanation a 200 reply gives for not holding a result."""
+    choice = _first(reply.get("choices")) or _first(reply.get("candidates"))
+    for error in (reply.get("error"), choice.get("error")):
+        if error:
+            return str(error.get("message") or error) if isinstance(error, dict) else str(error)
+    reasons = [
+        str(r) for r in (
+            choice.get("finish_reason"), choice.get("native_finish_reason"), choice.get("finishReason"),
+            (reply.get("promptFeedback") or {}).get("blockReason"),
+        ) if r and str(r).lower() != "stop"
+    ]
+    if text:
+        reasons.append(f"the model answered with text: {text[:300]}")
+    return "; ".join(reasons) or f"no reason given: {json.dumps(reply)[:300]}"
+
+
+def extract_image(reply: dict[str, Any], provider: str, images_api: bool) -> tuple[bytes, str, int]:
+    """Decode the image in a reply.
 
     Args:
-        response: Parsed JSON response from OpenRouter API.
+        reply: Parsed JSON reply.
+        provider: 'openrouter' or 'google'.
+        images_api: True for the OpenRouter /v1/images reply shape.
 
     Returns:
-        Tuple of (image_bytes, text_content) where image_bytes is the decoded
-        PNG data and text_content is any accompanying model text.
+        Tuple of (image bytes, accompanying model text, number of images returned).
 
     Raises:
-        RuntimeError: If no image data found in response.
+        Failure: If the reply holds no usable image.
     """
-    choices = response.get("choices", [])
-    if not choices:
-        error = response.get("error", {})
-        if error:
-            msg = error.get("message", str(error))
-            raise RuntimeError(f"API error: {msg}")
-        raise RuntimeError(f"No choices in response: {json.dumps(response)[:500]}")
-
-    message = choices[0].get("message", {})
-    text_content = message.get("content", "")
-    images = message.get("images", [])
-
-    if not images:
-        raise RuntimeError(
-            f"No images in response. Model text: {text_content or '(empty)'}"
-        )
-
-    # Defensive extraction — response shapes vary across OR models/providers, and
-    # a rigid images[0]["image_url"]["url"] chain KeyErrors/TypeErrors on any
-    # variant, masking the real cause. Accept the standard nested shape, an inline
-    # image_url string, a direct url, or a bare string.
-    first = images[0]
-    data_url = None
-    if isinstance(first, str):
-        data_url = first
-    elif isinstance(first, dict):
-        node = first.get("image_url")
-        if isinstance(node, dict):
-            data_url = node.get("url")
-        elif isinstance(node, str):
-            data_url = node
-        data_url = data_url or first.get("url")
-    if not data_url:
-        raise RuntimeError(
-            "Could not extract image URL from response. "
-            f"images[0] shape: {json.dumps(first)[:200]}"
-        )
-    log.debug(f"Image data URL prefix: {data_url[:60]}...")
-    log.debug(f"Image data URL total length: {len(data_url)} chars")
-
-    # Strip data URL prefix: "data:image/png;base64,..."
-    if "," in data_url:
-        b64_data = data_url.split(",", 1)[1]
+    text = ""
+    sources: list[Any] = []
+    if images_api:
+        sources = [d.get("b64_json") for d in reply.get("data") or [] if isinstance(d, dict)]
+    elif provider == "openrouter":
+        message = _first(reply.get("choices")).get("message") or {}
+        text = _content_text(message.get("content"))
+        # Shapes vary across models: {"image_url": {"url"}}, {"image_url": "..."}, {"url"} or a bare string.
+        for item in message.get("images") or []:
+            node = (item.get("image_url") or item.get("url")) if isinstance(item, dict) else item
+            sources.append(node.get("url") if isinstance(node, dict) else node)
     else:
-        b64_data = data_url
-
-    image_bytes = base64.b64decode(b64_data)
-    log.info(f"Decoded image: {len(image_bytes)} bytes ({len(b64_data)} base64 chars)")
-    return image_bytes, text_content
-
-
-def extract_image_openrouter_images(response: dict) -> tuple[bytes, str]:
-    """Extract base64 image data from an OpenRouter /v1/images response.
-
-    The response shape is {"data": [{"b64_json": ..., "media_type": ...}], "usage": {...}}.
-
-    Args:
-        response: Parsed JSON response from the OpenRouter Images API.
-
-    Returns:
-        Tuple of (image_bytes, text_content); text_content is always empty
-        because the Images API returns no model text.
-
-    Raises:
-        RuntimeError: If no image data found in response.
-    """
-    data = response.get("data") or []
-    if not data:
-        error = response.get("error")
-        if error:
-            msg = error.get("message", str(error)) if isinstance(error, dict) else str(error)
-            raise RuntimeError(f"API error: {msg}")
-        raise RuntimeError(f"No image data in response: {json.dumps(response)[:500]}")
-
-    first = data[0]
-    b64_data = first.get("b64_json") if isinstance(first, dict) else None
-    if not b64_data:
-        raise RuntimeError(
-            "Could not extract b64_json from response. "
-            f"data[0] shape: {json.dumps(first)[:200]}"
-        )
-    image_bytes = base64.b64decode(b64_data)
-    log.info(
-        f"Decoded image: {len(image_bytes)} bytes "
-        f"({first.get('media_type', 'unknown media type')})"
-    )
-    return image_bytes, ""
+        parts = (_first(reply.get("candidates")).get("content") or {}).get("parts") or []
+        parts = [p for p in parts if isinstance(p, dict) and not p.get("thought")]
+        text = "\n".join(p["text"] for p in parts if p.get("text"))
+        # Google puts the finished image last.
+        sources = [p["inlineData"].get("data") for p in reversed(parts) if p.get("inlineData")]
+    sources = [s for s in sources if isinstance(s, str) and s]
+    if not sources:
+        raise Failure(f"No image in the reply: {_failure_reason(reply, text)}", "no_image")
+    if sources[0].startswith(("http://", "https://")):
+        raise Failure(f"The reply links to the image instead of holding it: {sources[0]}", "bad_reply")
+    try:
+        return base64.b64decode(sources[0].split(",", 1)[-1]), text, len(sources)
+    except ValueError as e:
+        raise Failure(f"The image in the reply is not valid base64: {e}", "bad_reply") from e
 
 
-def extract_image_google(response: dict) -> tuple[bytes, str]:
-    """Extract base64 image data from Google AI Studio response.
-
-    Args:
-        response: Parsed JSON response from Google generateContent API.
-
-    Returns:
-        Tuple of (image_bytes, text_content) where image_bytes is the decoded
-        PNG data and text_content is any accompanying model text.
+def extract_text(reply: dict[str, Any], provider: str) -> str:
+    """Text answer of an analysis reply.
 
     Raises:
-        RuntimeError: If no image data found or prompt was blocked by safety filter.
+        Failure: If the reply holds no text.
     """
-    candidates = response.get("candidates", [])
-    if not candidates:
-        block_reason = response.get("promptFeedback", {}).get("blockReason", "")
-        if block_reason:
-            raise RuntimeError(f"Prompt blocked by safety filter: {block_reason}")
-        raise RuntimeError(f"No candidates in response: {json.dumps(response)[:500]}")
-
-    parts = candidates[0].get("content", {}).get("parts", [])
-    if not parts:
-        raise RuntimeError("No parts in response candidate")
-
-    image_bytes = None
-    text_content = ""
-
-    for i, part in enumerate(parts):
-        if "inlineData" in part:
-            b64_data = part["inlineData"]["data"]
-            mime_type = part["inlineData"].get("mimeType", "unknown")
-            log.debug(f"Found inlineData in part[{i}]: {mime_type}, {len(b64_data)} base64 chars")
-            image_bytes = base64.b64decode(b64_data)
-            log.info(f"Decoded image: {len(image_bytes)} bytes")
-        elif "text" in part:
-            text_content = part["text"]
-            log.debug(f"Found text in part[{i}]: {text_content[:200]}")
-
-    if image_bytes is None:
-        raise RuntimeError(
-            f"No image data in response parts. Text: {text_content or '(empty)'}"
-        )
-
-    return image_bytes, text_content
-
-
-def extract_text_openrouter(response: dict) -> str:
-    """Extract text-only content from OpenRouter response (analyze mode).
-
-    Args:
-        response: Parsed JSON response from OpenRouter API.
-
-    Returns:
-        The model's text response.
-
-    Raises:
-        RuntimeError: If no text content found in response.
-    """
-    choices = response.get("choices", [])
-    if not choices:
-        error = response.get("error", {})
-        if error:
-            msg = error.get("message", str(error))
-            raise RuntimeError(f"API error: {msg}")
-        raise RuntimeError(f"No choices in response: {json.dumps(response)[:500]}")
-
-    message = choices[0].get("message", {})
-    raw_content = message.get("content", "")
-
-    # OpenRouter/OpenAI allow `content` to be either a plain string or an array of
-    # content parts (e.g. [{"type":"text","text":"..."}]). Normalize both to a string
-    # so callers always receive text, never a list.
-    if isinstance(raw_content, list):
-        text_content = "".join(
-            part.get("text", "")
-            for part in raw_content
-            if isinstance(part, dict) and part.get("type") == "text"
-        )
+    if provider == "openrouter":
+        text = _content_text((_first(reply.get("choices")).get("message") or {}).get("content"))
     else:
-        text_content = raw_content
-
-    if not text_content:
-        raise RuntimeError("No text content in response (empty model reply)")
-
-    log.info(f"Extracted text: {len(text_content)} chars")
-    return text_content
+        parts = (_first(reply.get("candidates")).get("content") or {}).get("parts") or []
+        text = "\n".join(p["text"] for p in parts if isinstance(p, dict) and p.get("text") and not p.get("thought"))
+    if not text.strip():
+        raise Failure(f"No text in the reply: {_failure_reason(reply)}", "no_text")
+    return text
 
 
-def extract_text_google(response: dict) -> str:
-    """Extract text-only content from Google AI Studio response (analyze mode).
-
-    Args:
-        response: Parsed JSON response from Google generateContent API.
-
-    Returns:
-        The model's text response.
-
-    Raises:
-        RuntimeError: If no text content found or prompt was blocked.
-    """
-    candidates = response.get("candidates", [])
-    if not candidates:
-        block_reason = response.get("promptFeedback", {}).get("blockReason", "")
-        if block_reason:
-            raise RuntimeError(f"Prompt blocked by safety filter: {block_reason}")
-        raise RuntimeError(f"No candidates in response: {json.dumps(response)[:500]}")
-
-    parts = candidates[0].get("content", {}).get("parts", [])
-    if not parts:
-        raise RuntimeError("No parts in response candidate")
-
-    text_parts = [part["text"] for part in parts if "text" in part]
-    if not text_parts:
-        raise RuntimeError("No text content in response parts")
-
-    text_content = "\n".join(text_parts)
-    log.info(f"Extracted text: {len(text_content)} chars")
-    return text_content
+def billed_cost(reply: dict[str, Any]) -> float | None:
+    """USD that OpenRouter billed for a reply, or None when it does not say."""
+    usage = reply.get("usage")
+    cost = usage.get("cost") if isinstance(usage, dict) else None
+    return cost if isinstance(cost, (int, float)) else None
 
 
 def find_imagemagick() -> str | None:
@@ -1654,7 +1442,28 @@ def find_imagemagick() -> str | None:
     return None
 
 
-# Leading-byte signatures, used to match returned image bytes to the -o extension.
+def run_magick(args: list[str], data: bytes, timeout: int = 60) -> bytes:
+    """Pipe image bytes through ImageMagick and return what it prints.
+
+    Only pipes, never file names: ImageMagick gives `%d`, `[0]` and `:` in a
+    name a meaning of their own, which once wrote paid images to other files.
+
+    Raises:
+        RuntimeError: If ImageMagick is missing, fails, or times out.
+    """
+    binary = find_imagemagick()
+    if not binary:
+        raise RuntimeError("ImageMagick is not installed (brew install imagemagick)")
+    try:
+        result = subprocess.run([binary, *args], input=data, capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(f"ImageMagick: {e}") from e
+    if result.returncode != 0:
+        raise RuntimeError(f"ImageMagick: {result.stderr.decode(errors='replace').strip()[-300:]}")
+    return result.stdout
+
+
+# Leading-byte signatures, used to tell what an image file really is.
 _IMAGE_SIGNATURES = (
     (b"\x89PNG\r\n\x1a\n", "png"),
     (b"\xff\xd8\xff", "jpeg"),
@@ -1670,49 +1479,247 @@ def sniff_image_format(data: bytes) -> str | None:
     return next((fmt for sig, fmt in _IMAGE_SIGNATURES if data.startswith(sig)), None)
 
 
-def write_image(image_bytes: bytes, output_path: Path) -> None:
-    """Write image bytes to output_path in the format its extension names.
+def image_size(data: bytes) -> tuple[int, int, bool] | None:
+    """Read (width, height, has alpha channel) from an image header.
 
-    Providers return PNG, JPEG or WebP whatever the -o extension says (e.g.
-    Gemini Flash Lite and Grok send JPEG, Muse and Recraft send WebP), so bytes
-    in another format are converted with ImageMagick. An unrecognized extension
-    means PNG. Without ImageMagick, or if conversion fails, the bytes are written
-    as-is with a warning — a paid-for image is never discarded.
+    Returns:
+        None when the bytes are not a readable PNG, JPEG, WebP or GIF, or end too early.
+    """
+    fmt = sniff_image_format(data)
+    complete = {
+        "png": b"IEND" in data[-4096:], "jpeg": b"\xff\xd9" in data[-4096:], "gif": b"\x3b" in data[-4096:],
+        "webp": len(data) >= max(30, int.from_bytes(data[4:8], "little") + 8),
+    }
+    if not complete.get(fmt):
+        return None
+    try:
+        if fmt == "png":
+            width, height, _depth, color = struct.unpack(">IIBB", data[16:26])
+            return (width, height, color in (4, 6) or b"tRNS" in data[:data.index(b"IDAT")]) if width and height else None
+        if fmt == "gif":
+            return (*struct.unpack("<HH", data[6:10]), False)
+        if fmt == "webp":
+            chunk = data[12:16]
+            if chunk == b"VP8X":
+                width, height = (int.from_bytes(data[i:i + 3], "little") + 1 for i in (24, 27))
+                return width, height, bool(data[20] & 0x10)
+            if chunk == b"VP8L":
+                bits = int.from_bytes(data[21:25], "little")
+                return (bits & 0x3FFF) + 1, (bits >> 14 & 0x3FFF) + 1, bool(bits >> 28 & 1)
+            width, height = struct.unpack("<HH", data[26:30])
+            return width & 0x3FFF, height & 0x3FFF, False
+        if fmt == "jpeg":
+            pos = 2
+            while data[pos] == 0xFF:
+                marker = data[pos + 1]
+                if marker == 0xFF:  # padding
+                    pos += 1
+                    continue
+                # Start-of-frame markers hold the size; C4, C8 and CC are other tables.
+                if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                    height, width = struct.unpack(">HH", data[pos + 5:pos + 9])
+                    return (width, height, False) if width and height else None
+                pos += 2 + int.from_bytes(data[pos + 2:pos + 4], "big")
+    except (struct.error, IndexError, ValueError):
+        pass
+    return None
+
+
+# OpenRouter refused a request at about 30 MB, and base64 adds a third.
+MAX_REFERENCE_BYTES = 21_000_000
+
+
+@lru_cache(maxsize=None)
+def load_references(
+    paths: tuple[str, ...], limit: int = MAX_REFERENCE_BYTES, min_side: int = 1,
+) -> tuple[EncodedImage, ...]:
+    """Read, check and encode reference images, shrinking only a set that is too big to send.
+
+    Cached, so the jobs of a batch share one copy of the same references.
 
     Args:
-        image_bytes: Raw image data from the API.
-        output_path: Destination; its suffix selects the target format.
+        paths: Reference image paths as given on the command line.
+        limit: Largest total size in bytes, before base64.
+        min_side: Smallest width and height the model accepts, in pixels.
+
+    Returns:
+        One (MIME type, base64) pair per path, in order.
     """
-    actual = sniff_image_format(image_bytes)
+    files: list[bytes] = []
+    for path in paths:
+        resolved = _contain_input_path(path, _ALLOW_EXTERNAL_INPUT)
+        if not resolved.is_file():
+            raise Failure(f"Reference image not found (or not a regular file): {path}")
+        try:
+            data = resolved.read_bytes()
+        except OSError as e:
+            raise Failure(f"Cannot read reference image {path}: {e}")
+        if not image_size(data):
+            raise Failure(f"Not a readable PNG, JPEG, WebP or GIF image: {path}. Convert it first, for example with magick or sips.")
+        files.append(data)
+
+    for i in sorted(range(len(files)), key=lambda i: -len(files[i])):
+        total = sum(map(len, files))
+        if total <= limit:
+            break
+        fmt, alpha = sniff_image_format(files[i]), image_size(files[i])[2]
+        target = "png" if alpha else "jpeg"
+        try:
+            smaller = run_magick([f"{fmt}:-[0]", "-resize", "2048x2048>", "-quality", "92", f"{target}:-"], files[i])
+        except RuntimeError as e:
+            raise Failure(f"References total {total / 1e6:.1f} MB, over the {limit / 1e6:.1f} MB limit, and could not be shrunk. {e}", "too_large")
+        if len(smaller) < len(files[i]):
+            print(f"Reference shrunk to fit the {limit / 1e6:.1f} MB limit: {paths[i]} "
+                  f"({len(files[i]) / 1e6:.1f} -> {len(smaller) / 1e6:.1f} MB)", file=sys.stderr)
+            files[i] = smaller
+    total = sum(map(len, files))
+    if total > limit:
+        raise Failure(f"References total {total / 1e6:.1f} MB even after shrinking; the limit is {limit / 1e6:.1f} MB. Pass fewer.", "too_large")
+    for path, data in zip(paths, files):
+        width, height, _ = image_size(data)
+        if min(width, height) < min_side:
+            raise Failure(f"Reference {path} is {width}x{height}; this model needs at least {min_side} px on each side.")
+    return tuple(encode_image(data) for data in files)
+
+
+def encode_image(data: bytes) -> EncodedImage:
+    """Base64 an image with the MIME type its bytes show, whatever its name says."""
+    return f"image/{sniff_image_format(data) or 'png'}", base64.b64encode(data).decode()
+
+
+def convert_image(data: bytes, output_path: Path) -> tuple[bytes, list[str]]:
+    """Convert image bytes to the format that output_path's extension names.
+
+    Providers return PNG, JPEG or WebP whatever the -o extension says (e.g.
+    Gemini Flash Lite and Grok send JPEG, Muse and Recraft send WebP). An
+    unrecognized extension means PNG. If conversion fails the bytes come back
+    as they are — a paid-for image is never discarded.
+
+    Returns:
+        Tuple of (image bytes, warnings for the result JSON).
+    """
+    actual = sniff_image_format(data)
     wanted = _EXT_FORMATS.get(output_path.suffix.lower(), "png")
-    if actual is None or actual == wanted:
-        output_path.write_bytes(image_bytes)
-        return
-    unconverted = (
-        f"model returned {actual.upper()} but {output_path.name} expects {wanted.upper()}; "
-        f"saved unconverted"
-    )
-    magick_cmd = find_imagemagick()
-    if not magick_cmd:
-        print(f"WARNING: {unconverted} (brew install imagemagick to convert).", file=sys.stderr)
-        output_path.write_bytes(image_bytes)
-        return
-    with tempfile.NamedTemporaryFile(suffix=f".{actual}", delete=False) as tmp:
-        tmp_path = Path(tmp.name)
+    if actual == wanted:
+        return data, []
     try:
-        tmp_path.write_bytes(image_bytes)
-        # "<format>:<path>" forces the encoder even for an unrecognized extension
-        result = subprocess.run(
-            [magick_cmd, str(tmp_path), f"{wanted}:{output_path}"],
-            capture_output=True, text=True, timeout=60,
-        )
+        converted = run_magick([f"{actual}:-[0]", f"{wanted}:-"], data)
+        if not image_size(converted):
+            raise RuntimeError("ImageMagick returned no image")
+    except RuntimeError as e:
+        return data, [f"saved as {actual.upper()} although the name says {wanted.upper()}: {e}"]
+    return converted, []
+
+
+def replace_file(path: Path, data: bytes) -> None:
+    """Write data to path in one step, so a full disk cannot damage the old file."""
+    # Random, because the threads of a batch share a process ID and names can be long and alike.
+    temp = path.with_name(f".{path.name[:40]}.{os.urandom(6).hex()}.tmp")
+    try:
+        with temp.open("xb") as f:  # x: never write through a link someone left here
+            f.write(data)
+        temp.replace(path)
     finally:
-        tmp_path.unlink(missing_ok=True)
-    if result.returncode != 0:
-        print(f"WARNING: {unconverted} (ImageMagick: {result.stderr.strip()[-300:]}).", file=sys.stderr)
-        output_path.write_bytes(image_bytes)
-        return
-    print(f"Converted {actual.upper()} -> {wanted.upper()}: {output_path}", file=sys.stderr)
+        temp.unlink(missing_ok=True)
+
+
+def save_spare(path: Path, data: bytes) -> Path:
+    """Write data to path, or to the first free path-2, path-3, ... when it is taken."""
+    for n in itertools.count(1):
+        spare = path if n == 1 else path.with_name(f"{path.stem}-{n}{path.suffix}")
+        try:
+            with spare.open("xb") as f:
+                f.write(data)
+            return spare
+        except FileExistsError:
+            pass
+    raise AssertionError("unreachable: count() has no end")
+
+
+def same_file(a: str | Path, b: str | Path) -> bool:
+    """Whether both paths exist and are one file, also when only the letter case differs."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+_OPAQUE_WARNING = "asked for a transparent background but the image has none"
+
+
+def check_image(data: bytes, aspect_ratio: str | None, size: str | None, transparent: bool) -> list[str]:
+    """Compare a saved image with what was asked for.
+
+    Args:
+        data: The bytes on disk.
+        aspect_ratio: Requested ratio such as '16:9', or None to skip the check.
+        size: Requested size such as '2K', or None to skip the check.
+        transparent: Whether a transparent background was requested.
+
+    Returns:
+        One warning per mismatch.
+    """
+    width, height, alpha = image_size(data)
+    warnings = []
+    if aspect_ratio and ":" in aspect_ratio:
+        w, h = map(float, aspect_ratio.split(":"))
+        if abs(width / height / (w / h) - 1) > 0.05:
+            warnings.append(f"asked for {aspect_ratio} but got {width}x{height}")
+    if size:
+        # Models read "2K" as 2048 or more on the long side.
+        pixels = float(size[:-1]) * 1000 if size.endswith("K") else float(size)
+        if max(width, height) < pixels * 0.9:
+            warnings.append(f"asked for {size} but got only {width}x{height}")
+    if transparent:
+        opaque = not alpha
+        if alpha and find_imagemagick():
+            try:
+                opaque = run_magick([f"{sniff_image_format(data)}:-", "-format", "%[opaque]", "info:-"], data).strip().lower() == b"true"
+            except RuntimeError as e:
+                log.info(f"Could not check the alpha channel: {e}")
+        if opaque:
+            warnings.append(_OPAQUE_WARNING)
+    return warnings
+
+
+PREVIEW_PIXELS = 1024
+
+
+def state_path(name: str) -> Path:
+    """Path of a file in the project's .ai-image-creator folder, which is created if needed.
+
+    Raises:
+        PermissionError: If a link leads that folder out of the project. A project
+            from someone else may contain one, and no option named this path.
+    """
+    path = Path(".ai-image-creator") / name
+    folder = path.parent.resolve()
+    if not (_ALLOW_EXTERNAL_OUTPUT or _is_within_cwd(folder)):
+        raise PermissionError(f"{path.parent} leads outside the project, to {folder}")
+    folder.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def make_preview(data: bytes, output_path: Path) -> Path | None:
+    """Save a small JPEG copy, so that looking at the result costs few tokens.
+
+    Transparent areas show as magenta. Previews live next to costs.json, in the
+    folder projects already keep out of git, and are overwritten per output path.
+
+    Returns:
+        The preview path, or None when ImageMagick cannot make one.
+    """
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", output_path.stem)[:60]
+    size = f"{PREVIEW_PIXELS}x{PREVIEW_PIXELS}>"
+    try:
+        small = run_magick(
+            [f"{sniff_image_format(data)}:-[0]", "-resize", size, "-background", "magenta", "-flatten", "-quality", "85", "jpeg:-"], data)
+        preview = state_path(f"previews/{name}-{zlib.crc32(str(output_path).encode()):08x}.jpg")
+        replace_file(preview, small)
+    except (RuntimeError, OSError) as e:
+        print(f"WARNING: no preview made: {e}", file=sys.stderr)
+        return None
+    return preview
 
 
 def check_ffmpeg_despill() -> bool:
@@ -1731,71 +1738,35 @@ def check_ffmpeg_despill() -> bool:
         return False
 
 
-def process_transparent(input_path: Path, output_path: Path) -> None:
-    """Remove green screen background and trim transparent padding.
+def remove_green_screen(image_bytes: bytes) -> bytes:
+    """Turn a green background transparent and trim the empty border.
 
-    3-step pipeline:
-    1. FFmpeg chroma key — removes green background pixels
-    2. FFmpeg despill — removes green fringe from edges (if available)
-    3. ImageMagick trim — crops transparent padding
+    1. FFmpeg colour key — makes green background pixels transparent
+    2. FFmpeg despill — removes the green fringe (FFmpeg 4.3+)
+    3. ImageMagick trim — crops the transparent border
 
-    Args:
-        input_path: Path to the raw generated image (with green background).
-        output_path: Final output path for the transparent image.
+    Returns:
+        PNG bytes with an alpha channel.
 
     Raises:
-        RuntimeError: If required tools are missing or processing fails.
+        RuntimeError: If a tool is missing, fails or times out.
     """
-    # Check tool availability
-    ffmpeg_path = shutil.which("ffmpeg")
-    if not ffmpeg_path:
-        raise RuntimeError(
-            "Transparent mode requires FFmpeg. Install with: brew install ffmpeg"
-        )
-
-    magick_cmd = find_imagemagick()
-    if not magick_cmd:
-        raise RuntimeError(
-            "Transparent mode requires ImageMagick. Install with: brew install imagemagick"
-        )
-
-    has_despill = check_ffmpeg_despill()
-
-    # Step 1+2: FFmpeg chroma key (+ despill if available)
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp_keyed:
-        tmp_keyed_path = Path(tmp_keyed.name)
-
+    vf = "colorkey=0x00FF00:0.3:0.15"
+    if check_ffmpeg_despill():
+        vf += ",despill=green"
+    else:
+        print("WARNING: FFmpeg despill filter not available (requires 4.3+). "
+              "Green fringe removal skipped.", file=sys.stderr)
     try:
-        if has_despill:
-            vf = "colorkey=0x00FF00:0.3:0.15,despill=green"
-        else:
-            print("WARNING: FFmpeg despill filter not available (requires 4.3+). "
-                  "Green fringe removal skipped.", file=sys.stderr)
-            vf = "colorkey=0x00FF00:0.3:0.15"
-
-        log.info(f"FFmpeg chroma key: {vf}")
         result = subprocess.run(
-            ["ffmpeg", "-i", str(input_path), "-vf", vf, "-y", str(tmp_keyed_path)],
-            capture_output=True, text=True, timeout=60,
+            ["ffmpeg", "-v", "error", "-i", "pipe:0", "-vf", vf, "-f", "image2pipe", "-c:v", "png", "pipe:1"],
+            input=image_bytes, capture_output=True, timeout=60,
         )
-        if result.returncode != 0:
-            raise RuntimeError(f"FFmpeg chroma key failed: {result.stderr[-500:]}")
-
-        # Step 3: ImageMagick trim transparent padding
-        log.info("ImageMagick trim")
-        # IM7 (`magick`) and IM6 (`convert`) differ only in the executable —
-        # the trim arguments are identical, so build them once.
-        trim_args = [magick_cmd, str(tmp_keyed_path), "-fuzz", "15%", "-trim", "+repage", str(output_path)]
-
-        result = subprocess.run(trim_args, capture_output=True, text=True, timeout=60)
-        if result.returncode != 0:
-            raise RuntimeError(f"ImageMagick trim failed: {result.stderr[-500:]}")
-
-        print("Transparent background processing complete.", file=sys.stderr)
-
-    finally:
-        # Cleanup temp file
-        tmp_keyed_path.unlink(missing_ok=True)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(f"FFmpeg colour key: {e}") from e
+    if result.returncode != 0 or not result.stdout:
+        raise RuntimeError(f"FFmpeg colour key failed: {result.stderr.decode(errors='replace')[-300:]}")
+    return run_magick(["png:-", "-fuzz", "15%", "-trim", "+repage", "png32:-"], result.stdout)
 
 
 def _fmt_ts(seconds: float) -> str:
@@ -1864,11 +1835,15 @@ def extract_keyframes(
         frames: list[tuple[float, Path]] = []
         for i, ts in enumerate(timestamps):
             fp = out_dir / f"kf_{i:04d}.jpg"
-            result = subprocess.run(
-                ["ffmpeg", "-ss", f"{ts:.3f}", "-i", str(video_path),
-                 "-frames:v", "1", "-vf", vf, "-q:v", "3", "-y", str(fp)],
-                capture_output=True, text=True, timeout=60,
-            )
+            try:
+                result = subprocess.run(
+                    ["ffmpeg", "-ss", f"{ts:.3f}", "-i", str(video_path),
+                     "-frames:v", "1", "-vf", vf, "-q:v", "3", "-y", str(fp)],
+                    capture_output=True, text=True, timeout=60,
+                )
+            except subprocess.TimeoutExpired:
+                log.debug(f"keyframe extract timed out @ {ts:.2f}s")
+                continue
             if result.returncode == 0 and fp.is_file():
                 frames.append((ts, fp))
             else:
@@ -1891,16 +1866,17 @@ def extract_keyframes(
 
 
 def build_contact_sheet(
-    frames: list[tuple[float, Path]],
+    frames: list[tuple[str, Path]],
     out_path: Path,
     columns: int = 4,
+    tile: str = "",
 ) -> bool:
-    """Tile keyframes into a single contact-sheet image (chronological order,
-    left→right, top→bottom).
+    """Tile (label, image) pairs into one contact sheet, left→right, top→bottom.
 
-    Prefers ImageMagick `montage` (adds per-tile M:SS timestamp labels); falls
-    back to ffmpeg's `tile` filter (unlabeled) so the only hard dependency is
-    ffmpeg. Returns True on success, False if neither tool could produce a sheet.
+    Prefers ImageMagick `montage` (labelled); falls back to ffmpeg's `tile`
+    filter (unlabelled, equal-sized JPEGs only) so that video keyframes need
+    nothing but ffmpeg. `tile` is an ImageMagick size such as "512x512>".
+    Returns True on success, False if neither tool could produce a sheet.
     """
     if not frames:
         return False
@@ -1917,9 +1893,10 @@ def build_contact_sheet(
 
     if montage_cmd:
         args_list = list(montage_cmd)
-        for ts, fp in frames:
-            args_list += ["-label", _fmt_ts(ts), str(fp)]
-        args_list += ["-tile", f"{columns}x", "-geometry", "+6+6",
+        for label, fp in frames:
+            # In a label % starts an escape and a leading @ reads a file.
+            args_list += ["-label", label.replace("%", "%%").lstrip("@"), str(fp)]
+        args_list += ["-tile", f"{columns}x", "-geometry", f"{tile}+6+6",
                       "-background", "white", str(out_path)]
         try:
             result = subprocess.run(args_list, capture_output=True, text=True, timeout=120)
@@ -1963,6 +1940,22 @@ def get_costs_path() -> Path:
     return Path.cwd() / ".ai-image-creator" / "costs.json"
 
 
+_LOG_LOCK = threading.Lock()
+
+
+@contextmanager
+def _locked(path: Path) -> Iterator[None]:
+    """Lock out other threads and, through a lock on path, other processes."""
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    with _LOG_LOCK, os.fdopen(os.open(path, flags, 0o600), "r+") as f:
+        if fcntl:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX)
+            except OSError as e:  # some network drives have no locks
+                log.info(f"No file locking here: {e}")
+        yield
+
+
 def log_cost_entry(
     response: dict[str, Any],
     provider: str,
@@ -1973,6 +1966,7 @@ def log_cost_entry(
     output_file: str,
     size_bytes: int,
     elapsed_seconds: float,
+    **extra: Any,
 ) -> None:
     """Append a cost entry to the project-level costs file.
 
@@ -1989,6 +1983,7 @@ def log_cost_entry(
         output_file: Output file path string.
         size_bytes: Size of generated image in bytes.
         elapsed_seconds: Total generation time.
+        **extra: Further fields to store, such as quality, refs or error.
     """
     costs_path = get_costs_path()
 
@@ -2000,8 +1995,8 @@ def log_cost_entry(
     # / report 0 tokens. `--costs` totals can therefore under-count.
     token_usage: dict[str, Any] = {}
     if provider == "openrouter":
-        usage = response.get("usage", {})
-        if usage:
+        usage = response.get("usage")
+        if isinstance(usage, dict):
             token_usage = {
                 "prompt_tokens": usage.get("prompt_tokens", 0),
                 "completion_tokens": usage.get("completion_tokens", 0),
@@ -2012,8 +2007,8 @@ def log_cost_entry(
                 token_usage["cost"] = usage["cost"]
     else:
         # Google AI Studio format
-        usage = response.get("usageMetadata", {})
-        if usage:
+        usage = response.get("usageMetadata")
+        if isinstance(usage, dict):
             token_usage = {
                 "prompt_tokens": usage.get("promptTokenCount", 0),
                 "completion_tokens": usage.get("candidatesTokenCount", 0),
@@ -2031,34 +2026,35 @@ def log_cost_entry(
         "size_bytes": size_bytes,
         "elapsed_seconds": round(elapsed_seconds, 1),
         "token_usage": token_usage,
+        **{k: v for k, v in extra.items() if v},
     }
+    if extra.get("error"):
+        entry["error"] = re.sub(r"(https?://[^\s?]+)\?\S+", r"\1", extra["error"])[:200]  # a signed link is a credential
 
-    # Read existing entries
-    costs_path.parent.mkdir(parents=True, exist_ok=True)
-    entries: list[dict[str, Any]] = []
-    if costs_path.exists():
-        try:
-            loaded = json.loads(costs_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, list):
-                entries = loaded
-            else:
-                log.warning(f"{costs_path} did not contain a list, starting fresh")
-        except (json.JSONDecodeError, OSError):
-            log.warning(f"Could not read {costs_path}, starting fresh")
-
-    entries.append(entry)
-    # Atomic write: temp file + rename to prevent corruption on Ctrl-C
-    import tempfile as _tf
-    with _tf.NamedTemporaryFile("w", dir=str(costs_path.parent), delete=False, suffix=".tmp") as f:
-        f.write(json.dumps(entries, indent=2) + "\n")
-        tmp_path = Path(f.name)
-    tmp_path.replace(costs_path)
+    # One writer at a time: parallel runs each replace the whole file.
+    with _locked(state_path("costs.lock")):
+        entries: list[dict[str, Any]] = []
+        if costs_path.exists():
+            try:
+                entries = json.loads(costs_path.read_text(encoding="utf-8"))
+                if not isinstance(entries, list):
+                    raise ValueError("not a list")
+            except ValueError as e:
+                kept = costs_path.with_name(f"costs.corrupt-{time.time_ns()}.json")
+                costs_path.replace(kept)
+                entries = []
+                print(f"WARNING: {costs_path} is damaged ({e}); kept as {kept.name}, starting a new log", file=sys.stderr)
+        entries.append(entry)
+        # Temp file + rename, so Ctrl-C cannot leave half a file
+        with tempfile.NamedTemporaryFile("w", dir=str(costs_path.parent), delete=False, suffix=".tmp") as f:
+            f.write(json.dumps(entries, indent=2) + "\n")
+        Path(f.name).replace(costs_path)
     log.info(f"Cost entry logged to {costs_path}")
 
     # Warn about .gitignore if applicable
     gitignore = Path.cwd() / ".gitignore"
     if gitignore.exists():
-        content = gitignore.read_text(encoding="utf-8")
+        content = gitignore.read_text(encoding="utf-8", errors="replace")
         if ".ai-image-creator" not in content:
             print(
                 "TIP: Consider adding '.ai-image-creator/' to .gitignore",
@@ -2066,750 +2062,814 @@ def log_cost_entry(
             )
 
 
-def display_costs() -> None:
-    """Display cost/generation history grouped by model.
+def _number(value: Any) -> float:
+    """value when it is a number, else 0 — old or hand-edited log entries may hold anything."""
+    return value if isinstance(value, (int, float)) else 0
 
-    Reads .ai-image-creator/costs.json from CWD and prints a formatted summary.
-    """
+
+def display_costs() -> None:
+    """Print this project's generation history and billed USD, grouped by model."""
     costs_path = get_costs_path()
     if not costs_path.exists():
-        print("No cost history found for this project.", file=sys.stderr)
-        print(f"Expected: {costs_path}", file=sys.stderr)
-        sys.exit(0)
-
+        print(f"No cost history found for this project.\nExpected: {costs_path}", file=sys.stderr)
+        return
     try:
         entries = json.loads(costs_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as e:
-        print(f"ERROR: Could not read costs file: {e}", file=sys.stderr)
-        sys.exit(1)
+    except (ValueError, OSError) as e:
+        raise Failure(f"Could not read costs file: {e}", "local")
+    entries = [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
 
-    if not entries:
-        print("No generation entries recorded.", file=sys.stderr)
-        sys.exit(0)
-
-    # Group by model
     by_model: dict[str, list[dict[str, Any]]] = {}
     for entry in entries:
-        model = entry.get("model", "unknown")
-        by_model.setdefault(model, []).append(entry)
+        by_model.setdefault(str(entry.get("model") or "unknown"), []).append(entry)
 
-    print(f"\nGeneration History ({len(entries)} total)")
+    def totals(group: list[dict[str, Any]]) -> str:
+        usage = [u if isinstance(u := e.get("token_usage"), dict) else {} for e in group]
+        costs = [u["cost"] for u in usage if isinstance(u.get("cost"), (int, float))]
+        missing = len(group) - len(costs)
+        return (
+            f"{len(group)} runs, USD {sum(costs):.3f}" + (f" (+ {missing} without a recorded cost)" if missing else "")
+            + f", {int(sum(_number(u.get('total_tokens')) for u in usage)):,} tokens"
+            + f", {sum(_number(e.get('elapsed_seconds')) for e in group):.0f}s"
+        )
+
     print(f"Project: {Path.cwd()}")
-    print("=" * 60)
-
-    total_tokens = 0
-    total_time = 0.0
-
-    for model, model_entries in sorted(by_model.items()):
-        model_tokens = sum(
-            e.get("token_usage", {}).get("total_tokens", 0) for e in model_entries
-        )
-        model_time = sum(e.get("elapsed_seconds", 0) for e in model_entries)
-        total_tokens += model_tokens
-        total_time += model_time
-
-        print(f"\n  {model}")
-        print(f"    Generations: {len(model_entries)}")
-        print(f"    Total tokens: {model_tokens:,}")
-        print(f"    Total time: {model_time:.1f}s")
-
-        # Show last 3 entries
-        for entry in model_entries[-3:]:
-            ts = entry.get("timestamp", "?")[:19]
-            out = entry.get("output_file", "?")
-            size = entry.get("size_bytes", 0)
-            print(f"      {ts}  {out} ({size / 1024:.1f} KB)")
-
-    print(f"\n{'=' * 60}")
-    print(f"  Total: {len(entries)} generations, {total_tokens:,} tokens, {total_time:.1f}s")
-    print()
+    for model, group in sorted(by_model.items()):
+        print(f"\n  {model}: {totals(group)}")
+        for entry in group[-3:]:
+            print(f"      {str(entry.get('timestamp'))[:19]}  {entry.get('output_file')} ({_number(entry.get('size_bytes')) / 1024:.0f} KB)")
+    print(f"\nTotal: {totals(entries)}")
 
 
-def main() -> None:
-    """Main entry point — parse args, generate image, write output."""
-    args = parse_args()
-
-    # Apply path-containment policy (defends against untrusted-instruction abuse).
-    global _ALLOW_EXTERNAL_INPUT, _ALLOW_EXTERNAL_OUTPUT
-    _ALLOW_EXTERNAL_INPUT = getattr(args, "allow_external_input", False)
-    _ALLOW_EXTERNAL_OUTPUT = getattr(args, "allow_external_output", False)
-
-    # Configure logging
-    setup_logging(debug=args.debug, verbose=args.verbose)
-
-    log.debug("=" * 60)
-    log.debug("AI Image Creator — Debug Session")
-    log.debug(f"Python: {sys.version}")
-    log.debug(f"Script: {__file__}")
-    log.debug(f"CWD: {os.getcwd()}")
-    log.debug(f"Args: {vars(args)}")
-    log.debug("=" * 60)
-
-    # Handle --costs (display and exit)
-    if args.costs:
-        display_costs()
-        sys.exit(0)
-
-    # Handle --list-models
-    if args.list_models:
-        print("Image generation model keywords:")
-        for kw, info in MODEL_REGISTRY.items():
-            default = " (default)" if info["id"] == DEFAULT_MODELS.get("openrouter") else ""
-            print(f"  {kw:13s} -> {info['id']}{default}")
-            print(f"                {info['description']}")
-            if info.get("api") == "images":
-                caps = info["caps"]
-                limits = [f"refs <= {caps.get('input_references', 0)}"]
-                if "resolution" in caps:
-                    limits.append(f"-s {'/'.join(caps['resolution'])}")
-                if "quality" in caps:
-                    limits.append(f"--quality {'/'.join(caps['quality'])}")
-                if "transparent" in caps.get("background", []):
-                    limits.append("native -t")
-                if "aspect_ratio" not in caps:
-                    limits.append("no -a")
-                print(f"                api: images · {' · '.join(limits)}")
-            else:
-                print(f"                api: chat · modalities: {', '.join(info['modalities'])}")
-        print("\nVideo analysis model keywords (--analyze-video, cheapest first):")
+def list_models(which: str) -> None:
+    """Print the image models one line each, one model in detail, or the video models."""
+    if which == "video":
+        presets = {kw: alias for alias, kw in VIDEO_MODEL_PRESETS.items()}
+        print("keyword | USD per 1M tokens in/out | context | notes")
         for kw, info in VIDEO_MODEL_REGISTRY.items():
-            default = " (default)" if kw == DEFAULT_VIDEO_MODEL else ""
-            print(f"  {kw:18s} -> {info['id']}{default}")
-            print(f"               {info['description']}")
-            print(f"               ${info['in']}/${info['out']} per 1M tok in/out, {info['ctx']} ctx")
-        print("\nVideo presets:")
-        for alias, kw in VIDEO_MODEL_PRESETS.items():
-            print(f"  {alias:18s} -> {kw} ({VIDEO_MODEL_REGISTRY[kw]['id']})")
-        sys.exit(0)
-
-    # Validate --analyze mode
-    if args.analyze:
-        if not args.ref:
-            print("ERROR: --analyze requires at least one reference image (-r)", file=sys.stderr)
-            sys.exit(1)
-        if args.transparent:
-            print("ERROR: --analyze is incompatible with --transparent", file=sys.stderr)
-            sys.exit(1)
-        if args.aspect_ratio or args.image_size:
-            print("ERROR: --analyze is incompatible with --aspect-ratio / --image-size", file=sys.stderr)
-            sys.exit(1)
-
-    # Validate --analyze-video mode
-    if args.analyze_video:
-        if args.analyze:
-            print("ERROR: --analyze and --analyze-video are mutually exclusive", file=sys.stderr)
-            sys.exit(1)
-        if not args.ref:
-            print("ERROR: --analyze-video requires a video via -r (file path or URL)", file=sys.stderr)
-            sys.exit(1)
-        if len(args.ref) != 1:
-            print("ERROR: --analyze-video accepts exactly one video source (-r)", file=sys.stderr)
-            sys.exit(1)
-        if args.provider != "openrouter":
-            print("ERROR: --analyze-video requires --provider openrouter (video models are OpenRouter-only)", file=sys.stderr)
-            sys.exit(1)
-        if args.transparent:
-            print("ERROR: --analyze-video is incompatible with --transparent", file=sys.stderr)
-            sys.exit(1)
-        if args.aspect_ratio or args.image_size:
-            print("ERROR: --analyze-video is incompatible with --aspect-ratio / --image-size", file=sys.stderr)
-            sys.exit(1)
-
-    if args.prose and not args.analyze_video:
-        print("ERROR: --prose only applies to --analyze-video", file=sys.stderr)
-        sys.exit(1)
-
-    if args.contact_sheet and not args.analyze_video:
-        print("ERROR: --contact-sheet only applies to --analyze-video", file=sys.stderr)
-        sys.exit(1)
-
-    if args.verify and not args.analyze_video:
-        print("ERROR: --verify only applies to --analyze-video", file=sys.stderr)
-        sys.exit(1)
-
-    # Structured JSON is the default for --analyze-video; --prose opts out.
-    video_json_mode = args.analyze_video and not args.prose
-
-    # Validate --output is provided (required unless --list-models, --costs, --analyze, or --analyze-video)
-    if not args.output and not args.analyze and not args.analyze_video:
-        print("ERROR: --output is required (unless using --list-models, --costs, --analyze, or --analyze-video)", file=sys.stderr)
-        sys.exit(1)
-
-    # Validate output path (contained to the project tree unless opted out)
-    output_path = _contain_output_path(args.output, _ALLOW_EXTERNAL_OUTPUT) if args.output else None
-    if output_path and output_path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
-        print(
-            "WARNING: Output file does not have an image extension. "
-            "The generated file will be PNG format regardless of extension.",
-            file=sys.stderr,
-        )
-
-    # Resolve model and modalities
-    if args.analyze_video:
-        model = resolve_video_model(args.model)
-        modalities = ["text"]
+            alias = f" [{presets[kw]}]" if kw in presets else ""
+            print(f"{kw}{alias} | {info['in']}/{info['out']} | {info['ctx']} | {info['description']}")
+    elif which == "image":
+        print("keyword | limits | model (details: --list-models KEYWORD; video analysis: --list-models video)")
+        for kw, info in MODEL_REGISTRY.items():
+            print(f"{kw} | {_limits(info)} | {info['description']}")
+    elif which.lower() in MODEL_REGISTRY:
+        info = MODEL_REGISTRY[which.lower()]
+        print(f"{which.lower()} | {info['id']}\n{info['description']}\n{_limits(info)}")
+        print(f"-a {' '.join(info.get('caps', {}).get('aspect_ratio', ['not checked for this model']))}")
     else:
-        model, modalities = resolve_model(args.model, args.provider)
+        close = difflib.get_close_matches(which.lower(), MODEL_REGISTRY, n=3, cutoff=0.5)
+        raise Failure(f"unknown model '{which}'." + (f" Did you mean: {', '.join(close)}?" if close else " Try --list-models."))
 
-    entry = None if args.analyze_video else registry_entry(model)
-    images_api = bool(entry and entry.get("api") == "images")
-    caps: dict[str, Any] = entry["caps"] if entry and images_api else {}
 
-    # Normalize + validate image size at the CLI boundary (e.g. "2k" -> "2K").
-    # Images-API models are checked against their own size list further down.
+def _limits(info: dict[str, Any]) -> str:
+    """Compact option limits of one registry entry."""
+    caps = info.get("caps", {})
+    parts = [f"refs {max_references(info)}"]
+    if caps.get("resolution"):
+        parts.append("-s " + "/".join(caps["resolution"]))
+    if "quality" in caps:
+        parts.append("--quality " + "/".join(caps["quality"]))
+    if renders_alpha(info):
+        parts.append("alpha")
+    if can_analyze(info):
+        parts.append("analyze")
+    return ", ".join(parts)
+
+
+def max_references(info: dict[str, Any]) -> int:
+    # A multimodal chat model without a published limit takes what the others do.
+    return info.get("caps", {}).get("input_references", 14 if can_analyze(info) else 0)
+
+
+def can_analyze(info: dict[str, Any]) -> bool:
+    return info.get("api") != "images" and "text" in info["modalities"]
+
+
+def image_sizes(info: dict[str, Any]) -> list[str]:
+    # An /v1/images model without published sizes picks its own; chat models share these.
+    return info.get("caps", {}).get("resolution", [] if info.get("api") == "images" else ["1K", "2K", "4K"])
+
+
+def renders_alpha(info: dict[str, Any]) -> bool:
+    return "transparent" in info.get("caps", {}).get("background", [])
+
+
+def _ratio(text: str) -> float:
+    width, height = text.split(":")
+    return float(width) / float(height)
+
+
+def check_options(args: argparse.Namespace, model: str, entry: dict[str, Any]) -> None:
+    """Stop before spending when the model cannot do what the options ask.
+
+    Only registered models have known limits; a full ID that is not in the
+    registry passes with a check of the option format alone.
+    """
+    errors: list[str] = []
+    kw = next((k for k, e in MODEL_REGISTRY.items() if e is entry), model)
+    caps = entry.get("caps", {})
+    images_api = entry.get("api") == "images"
+
+    if args.aspect_ratio:
+        args.aspect_ratio = args.aspect_ratio.strip().lower()
+        allowed = caps.get("aspect_ratio")
+        if args.aspect_ratio != "auto" and not re.fullmatch(r"(?!0+(\.0+)?:)\d+(\.\d+)?:(?!0+(\.0+)?$)\d+(\.\d+)?", args.aspect_ratio):
+            errors.append(f"--aspect-ratio must look like 16:9, not '{args.aspect_ratio}'")
+        elif allowed and args.aspect_ratio not in allowed:
+            nearest = ""
+            if args.aspect_ratio != "auto":
+                best = min((r for r in allowed if r != "auto"), key=lambda r: abs(math.log(_ratio(r) / _ratio(args.aspect_ratio))))
+                nearest = f"; nearest is {best}"
+            errors.append(f"'{kw}' does not accept --aspect-ratio {args.aspect_ratio}{nearest} (supported: {', '.join(allowed)})")
     if args.image_size:
-        size = args.image_size.strip().upper()
-        if size not in SUPPORTED_IMAGE_SIZES and not images_api:
-            print(
-                f"ERROR: invalid --image-size '{args.image_size}'. "
-                f"Supported: {', '.join(sorted(SUPPORTED_IMAGE_SIZES))}.",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        if size == "0.5K" and "preview" not in model:
-            print(
-                f"ERROR: --image-size 0.5K is only supported on the Gemini 3.1 Flash "
-                f"preview build, not '{model}'. Use 1K/2K/4K, or pass "
-                f"-m google/gemini-3.1-flash-image-preview-20260226.",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        args.image_size = size
+        args.image_size = args.image_size.strip().upper()
+        if args.image_size == "0.5K" and "preview" in model:
+            allowed = ["0.5K"]
+        else:
+            allowed = image_sizes(entry)
+        if args.image_size not in allowed:
+            errors.append(f"'{kw}' does not accept --image-size {args.image_size} "
+                          f"(supported: {', '.join(allowed) or 'none, the model picks its own size'})")
+    if args.quality:
+        args.quality = args.quality.strip().lower()
+        if args.quality not in caps.get("quality", []):
+            errors.append(f"'{kw}' does not accept --quality {args.quality} "
+                          f"(supported: {', '.join(caps.get('quality', [])) or 'none'})")
+    if entry and args.provider == "google" and (images_api or not entry["id"].startswith("google/")):
+        errors.append(f"'{kw}' needs --provider openrouter")
+    if entry and getattr(args, "analyze", False) and not can_analyze(entry):
+        errors.append(f"'{kw}' only makes images; for --analyze use {', '.join(k for k, e in MODEL_REGISTRY.items() if can_analyze(e))}")
+    elif entry and args.ref and len(args.ref) > max_references(entry):
+        errors.append(f"'{kw}' accepts at most {max_references(entry)} reference image(s), got {len(args.ref)}")
+    if errors:
+        raise Failure("; ".join(errors))
 
-    # Images-API models (/v1/images) — gate every option against the model's
-    # documented caps here, so an unsupported flag fails with a clear message
-    # instead of an opaque upstream 400 (or a silently ignored field).
-    if images_api:
-        kw = next(k for k, e in MODEL_REGISTRY.items() if e is entry)
-        cap_errors: list[str] = []
-        if args.provider != "openrouter":
-            cap_errors.append(f"'{kw}' uses the OpenRouter Images API — requires --provider openrouter")
-        if args.analyze:
-            cap_errors.append(f"'{kw}' outputs images only — use a multimodal chat model for --analyze (e.g. gemini)")
-        if args.aspect_ratio and "aspect_ratio" not in caps:
-            cap_errors.append(f"'{kw}' does not accept --aspect-ratio")
-        if args.image_size and args.image_size not in caps.get("resolution", []):
-            allowed = ", ".join(caps.get("resolution", [])) or "none (model picks its own size)"
-            cap_errors.append(f"'{kw}' does not accept --image-size {args.image_size} (supported: {allowed})")
-        if args.quality and args.quality not in caps.get("quality", []):
-            allowed = ", ".join(caps.get("quality", [])) or "none"
-            cap_errors.append(f"'{kw}' does not accept --quality {args.quality} (supported: {allowed})")
-        max_refs = caps.get("input_references", 0)
-        if args.ref and len(args.ref) > max_refs:
-            cap_errors.append(f"'{kw}' accepts at most {max_refs} reference image(s) via -r, got {len(args.ref)}")
-        if cap_errors:
-            for err_msg in cap_errors:
-                print(f"ERROR: {err_msg}", file=sys.stderr)
-            sys.exit(1)
-    elif args.quality:
-        quality_kws = [k for k, e in MODEL_REGISTRY.items() if "quality" in e.get("caps", {})]
-        print(f"ERROR: --quality is only supported by: {', '.join(quality_kws)}", file=sys.stderr)
-        sys.exit(1)
-    # Native transparency (background=transparent) replaces the green-screen pipeline.
-    native_transparent = args.transparent and "transparent" in caps.get("background", [])
 
-    # Video source for --analyze-video (a file path or URL passed via -r).
-    # Kept separate from the image ref_images plumbing below.
-    video_source: str | None = None
-    if args.analyze_video:
-        vsrc = str(args.ref[0])
-        if vsrc.startswith("http://"):
-            print(f"WARNING: cleartext http:// video URL (prefer https): {vsrc}", file=sys.stderr)
-        if not vsrc.startswith(("http://", "https://")):
-            vpath = _contain_input_path(vsrc, _ALLOW_EXTERNAL_INPUT)
-            # is_file() (not exists()) so a directory/special file fails here with
-            # a clear error instead of an uncaught IsADirectoryError at read time.
-            if not vpath.is_file():
-                print(
-                    f"ERROR: Video file not found (or not a regular file): {vsrc}\n"
-                    f"  (if this is a URL, prefix it with http:// or https://)",
-                    file=sys.stderr,
-                )
-                sys.exit(1)
-            if vpath.suffix.lower() not in VIDEO_MIME_MAP:
-                print(f"WARNING: Unusual video extension: {vsrc}", file=sys.stderr)
-            size_bytes = vpath.stat().st_size
-            if size_bytes == 0:
-                print(f"ERROR: Video file is empty: {vsrc}", file=sys.stderr)
-                sys.exit(1)
-            size_mb = size_bytes / (1024 * 1024)
-            if size_mb > 20:
-                print(
-                    f"WARNING: Video is {size_mb:.1f} MB — large base64 payloads may be "
-                    f"rejected or slow. Consider a hosted URL or a shorter/lower-res clip.",
-                    file=sys.stderr,
-                )
-        video_source = vsrc
-        print(f"Video source: {vsrc}", file=sys.stderr)
+def check_output(output: str) -> tuple[Path, Path]:
+    """Validate --output before anything is spent.
 
-    # Frame grounding for --contact-sheet / --verify: extract keyframes once and
-    # build a contact sheet. Local files only (ffmpeg cannot read a remote URL
-    # without downloading) — warn and skip otherwise. Never hard-exit on a
-    # missing dep: grounding is an additive aid, the analysis itself proceeds.
-    grounding_tmpdir: Path | None = None
-    grounding_frames: list[tuple[float, Path]] | None = None
-    grounding_sheet: Path | None = None
-    if args.analyze_video and video_source and (args.contact_sheet or args.verify):
-        which = " / ".join(
-            f for f, on in (("--contact-sheet", args.contact_sheet), ("--verify", args.verify)) if on
+    Returns:
+        Tuple of (image path, path of the .prompt.md settings file beside it).
+    """
+    path = _contain_output_path(output, _ALLOW_EXTERNAL_OUTPUT)
+    if path.is_dir():
+        raise Failure(f"--output is a folder: {path}")
+    # Resolved as well: an old settings file may be a link to somewhere else.
+    sidecar = _contain_output_path(str(path.with_suffix(".prompt.md")), _ALLOW_EXTERNAL_OUTPUT)
+    if sidecar == path:
+        raise Failure(f"{path.stem}.prompt.md is a link to the image itself; remove it first.")
+    folder = next(p for p in path.parents if p.exists())
+    if not folder.is_dir() or not os.access(folder, os.W_OK | os.X_OK):
+        raise Failure(f"Cannot write to {folder}")
+    if path.suffix.lower() not in _EXT_FORMATS:
+        print("WARNING: --output has no known image extension; the file will be PNG.", file=sys.stderr)
+    return path, sidecar
+
+
+def build_routes(provider: str, model: str, images_api: bool = False) -> list[Route]:
+    """Gateway first when configured, then the direct API when its key is set."""
+    mode, config = detect_mode(provider)
+    routes: list[Route] = []
+    if mode == "gateway":
+        routes.append((mode, build_gateway_url(provider, model, config, images_api), build_headers(provider, mode, config)))
+    if config.get("direct_key"):
+        routes.append(("direct", build_direct_url(provider, model, images_api), build_headers(provider, "direct", config)))
+    return routes
+
+
+def log_cost(reply: dict[str, Any], args: argparse.Namespace, model: str, mode: str, output: str,
+             elapsed: float, size_bytes: int = 0, **extra: Any) -> None:
+    """Record a billed reply. A log problem is reported, never fatal: the image matters more."""
+    try:
+        log_cost_entry(
+            response=reply, provider=args.provider, model=model, mode=mode, aspect_ratio=args.aspect_ratio,
+            image_size=args.image_size, output_file=output, size_bytes=size_bytes, elapsed_seconds=elapsed, **extra,
         )
-        is_url = video_source.startswith(("http://", "https://"))
-        if is_url:
-            print(f"WARNING: {which} needs local frames; skipped for a URL source.", file=sys.stderr)
-        elif not shutil.which("ffmpeg"):
-            print(f"WARNING: {which} requires ffmpeg (not found); skipping frame grounding.", file=sys.stderr)
-        else:
-            grounding_tmpdir = Path(tempfile.mkdtemp(prefix="aivc_kf_"))
-            atexit.register(shutil.rmtree, grounding_tmpdir, ignore_errors=True)
-            print("Extracting keyframes for grounding...", file=sys.stderr)
-            grounding_frames = extract_keyframes(Path(video_source), grounding_tmpdir)
-            if not grounding_frames:
-                print("WARNING: keyframe extraction produced no frames; skipping grounding.", file=sys.stderr)
-            else:
-                sheet_target = (
-                    _contain_output_path(args.contact_sheet, _ALLOW_EXTERNAL_OUTPUT)
-                    if args.contact_sheet
-                    else (grounding_tmpdir / "contact_sheet.png")
-                )
-                if build_contact_sheet(grounding_frames, sheet_target):
-                    grounding_sheet = sheet_target
-                    if args.contact_sheet:
-                        print(f"Contact sheet ({len(grounding_frames)} frames): {sheet_target}", file=sys.stderr)
-                else:
-                    print("WARNING: contact sheet could not be built.", file=sys.stderr)
+    except OSError as e:
+        print(f"WARNING: could not write the cost log: {e}", file=sys.stderr)
 
-    # Validate reference images (image-generation / --analyze paths only)
-    ref_images = [] if args.analyze_video else (args.ref or [])
-    if ref_images:
-        # Chat-endpoint models need multimodal input; Images-API models were
-        # already checked against their input_references cap above.
-        if not images_api and "text" not in modalities:
-            ref_kws = [
-                k for k, e in MODEL_REGISTRY.items()
-                if e.get("caps", {}).get("input_references", 0) > 0
-                or (e.get("api") != "images" and "text" in e["modalities"])
-            ]
-            _mm_hint = (
-                "Use --model gemini or geminipro"
-                if args.provider == "google"
-                else f"Use --model {', '.join(ref_kws)}"
-            )
-            print(
-                f"ERROR: Reference images (-r) are not supported by '{model}'.\n"
-                f"{_mm_hint} for image editing/style transfer "
-                f"(--analyze needs a multimodal chat model; all but gemini/geminipro need --provider openrouter).",
-                file=sys.stderr,
-            )
-            sys.exit(1)
 
-        # Validate all ref files exist and stay within the project tree
-        for ref_path in ref_images:
-            resolved_ref = _contain_input_path(ref_path, _ALLOW_EXTERNAL_INPUT)
-            if not resolved_ref.exists():
-                print(f"ERROR: Reference image not found: {ref_path}", file=sys.stderr)
-                sys.exit(1)
-            if resolved_ref.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
-                print(f"WARNING: Unusual image extension: {ref_path}", file=sys.stderr)
+# The options a --batch job may set, with their JSON types.
+BATCH_KEYS: dict[str, type] = {
+    "output": str, "prompt": str, "prompt_file": str, "prompt_prefix": str, "model": str, "aspect_ratio": str,
+    "image_size": str, "quality": str, "provider": str, "ref": list, "transparent": bool,
+}
 
-        print(f"Reference images: {len(ref_images)} file(s)", file=sys.stderr)
 
-    # Validate transparent mode tools
-    if args.transparent:
-        if output_path and output_path.suffix.lower() in (".jpg", ".jpeg"):
-            print("ERROR: --transparent requires a PNG or WebP --output — JPEG has no alpha channel.", file=sys.stderr)
-            sys.exit(1)
-        if native_transparent:
-            print("Transparent mode: enabled (native background=transparent)", file=sys.stderr)
-        else:
-            if not shutil.which("ffmpeg"):
-                print("ERROR: Transparent mode requires FFmpeg. Install with: brew install ffmpeg", file=sys.stderr)
-                sys.exit(1)
-            if not find_imagemagick():
-                print("ERROR: Transparent mode requires ImageMagick. Install with: brew install imagemagick", file=sys.stderr)
-                sys.exit(1)
-            print("Transparent mode: enabled", file=sys.stderr)
+def load_jobs(source: str) -> list[argparse.Namespace]:
+    """Read a --batch job list and turn each job into the options of a single run."""
+    try:
+        text = sys.stdin.read() if source == "-" else _contain_input_path(source, _ALLOW_EXTERNAL_INPUT).read_text(encoding="utf-8")
+        batch = json.loads(text)
+    except (OSError, ValueError) as e:
+        raise Failure(f"Cannot read --batch JSON: {e}") from e
+    if isinstance(batch, list):
+        batch = {"jobs": batch}
+    jobs = batch.get("jobs") if isinstance(batch, dict) else None
+    defaults = batch.get("defaults", {}) if isinstance(batch, dict) else {}
+    if not isinstance(jobs, list) or not jobs or not all(isinstance(j, dict) for j in [defaults, *jobs]) or set(batch) - {"defaults", "jobs"}:
+        raise Failure('--batch needs a JSON list of jobs, or {"defaults": {...}, "jobs": [...]} with no other keys')
 
-    # Default prompt for analyze / analyze-video mode (if user didn't provide one).
-    # Always assign the analyze default here — do NOT fall through to a stale
-    # tmp/prompt.txt left over from a prior generation, which resolve_prompt would
-    # otherwise silently pick up as the analysis instruction. To supply a custom
-    # analysis prompt, pass --prompt or --prompt-file explicitly.
-    if (args.analyze or args.analyze_video) and not args.prompt and not args.prompt_file:
-        if args.analyze_video:
-            args.prompt = DEFAULT_VIDEO_PROMPT_JSON if video_json_mode else DEFAULT_VIDEO_PROMPT_PROSE
-            log.debug(f"Using default analyze-video prompt ({'json' if video_json_mode else 'prose'})")
-        else:
-            args.prompt = (
-                "Describe this image in detail. Include the subject, style, colors, "
-                "composition, mood, and any text visible in the image."
-            )
-            log.debug("Using default analyze prompt")
+    options: list[argparse.Namespace] = []
+    errors: list[str] = []
+    for number, job in enumerate(jobs, 1):
+        if "prompt" in job or "prompt_file" in job:
+            job = {"prompt": None, "prompt_file": None, **job}
+        # A job's value replaces the default; null removes it.
+        job = {k: v for k, v in {**defaults, **job}.items() if v is not None}
+        if isinstance(job.get("ref"), str):
+            job["ref"] = [job["ref"]]
+        for key, value in job.items():
+            kind = BATCH_KEYS.get(key)
+            if not kind:
+                close = difflib.get_close_matches(key, BATCH_KEYS, n=1, cutoff=0.4)
+                errors.append(f"job {number}: unknown key '{key}'" + (f", did you mean '{close[0]}'?" if close else ""))
+            elif not isinstance(value, kind) or (kind is list and not all(isinstance(v, str) for v in value)):
+                errors.append(f"job {number}: '{key}' must be {'a list of paths' if kind is list else 'true or false' if kind is bool else 'text'}")
+        if job.get("provider", "openrouter") not in DEFAULT_MODELS:
+            errors.append(f"job {number}: 'provider' must be {' or '.join(DEFAULT_MODELS)}")
+        if "output" not in job:
+            errors.append(f"job {number}: 'output' is missing")
+        if ("prompt" in job) == ("prompt_file" in job):
+            errors.append(f"job {number}: give either 'prompt' or 'prompt_file'")
+        options.append(argparse.Namespace(**{**dict.fromkeys(BATCH_KEYS), "provider": "openrouter", **job}))
+    if errors:
+        raise Failure("; ".join(errors))
+    return options
 
-    # Resolve prompt
+
+def check_collisions(jobs: list[Job]) -> list[str]:
+    """Find jobs of one batch that would overwrite or depend on each other's files."""
+    errors: list[str] = []
+    writers: dict[str, int] = {}
+    for number, job in enumerate(jobs, 1):
+        for path in (job.output, job.sidecar):
+            # Lower case, because macOS and Windows file names ignore case.
+            other = writers.setdefault(str(path).lower(), number)
+            if other != number:
+                errors.append(f"job {number}: writes the same {path.name} as job {other}")
+    for number, job in enumerate(jobs, 1):
+        blocked = next((writers[str(p).lower()] for p in job.output.parents if str(p).lower() in writers), None)
+        if blocked:
+            errors.append(f"job {number}: needs a folder where job {blocked} writes a file")
+        for source in [*(job.args.ref or []), *filter(None, [job.args.prompt_file])]:
+            # A job may edit its own output in place: every reference was read before anything is sent.
+            if writers.get(str(Path(source).resolve()).lower(), number) != number:
+                errors.append(f"job {number}: {source} is written by this batch; make it first, then run the rest")
+    return errors
+
+
+def run_batch(args: argparse.Namespace) -> dict[str, Any]:
+    """Run --batch jobs in parallel, after all of them passed every check.
+
+    Prints one JSON line per job as it finishes, so that a caller that is cut
+    off still knows what was made.
+
+    Ctrl-C or SIGTERM sends nothing new, but waits for the requests that are
+    already sent, because those are paid for. A second one stops the wait.
+
+    Returns:
+        The summary for the last line.
+    """
+    if not 1 <= args.jobs <= 8:
+        raise Failure("--jobs must be between 1 and 8")
+    extra = [k for k in (*BATCH_KEYS, "prose", "contact_sheet", "verify") if getattr(args, k, None) and not (k == "provider" and args.provider == "openrouter")]
+    if extra or args.analyze or args.analyze_video:
+        raise Failure(f"--batch takes its options from the JSON, not from {', '.join('--' + k.replace('_', '-') for k in extra) or '--analyze'}")
+    options = load_jobs(args.batch)
+    jobs: list[Job] = []
+    errors: list[str] = []
+    for number, job_args in enumerate(options, 1):
+        try:
+            jobs.append(prepare(job_args))
+        except Failure as e:
+            errors.append(f"job {number} ({job_args.output}): {e}")
+    errors += check_collisions(jobs) if not errors else []
+    if errors:
+        raise Failure(f"Nothing was sent. {len(errors)} problem(s) in {len(options)} jobs: " + "; ".join(errors))
+    if args.dry_run:
+        return {"ok": True, "dry_run": True, "batch": True, "jobs": [describe(job) for job in jobs]}
+
+    routes = [build_routes(job.args.provider, job.model, job.api == "images") for job in jobs]
+    _STOP.clear()
+    unusable: set[str] = set()  # providers whose key or credits failed
+
+    def run(i: int) -> dict[str, Any]:
+        provider = jobs[i].args.provider
+        try:
+            if _STOP.is_set() or provider in unusable:
+                raise Failure("Not sent, because the batch was stopped.", "skipped", retry_safe=True)
+            return generate(jobs[i], routes[i], args.preview)
+        except Failure as e:
+            if e.result["error_type"] in ("credentials", "credits"):
+                unusable.add(provider)  # its other jobs would fail the same way
+            return e.result
+        except Exception as e:
+            traceback.print_exc()
+            return Failure(f"Unexpected {type(e).__name__}: {e}", "internal", maybe_billed=True).result
+
+    results: list[dict[str, Any]] = [{} for _ in jobs]
+    with ThreadPoolExecutor(args.jobs) as pool:
+        try:
+            pending = {pool.submit(run, i): i for i in range(len(jobs))}
+        except KeyboardInterrupt:
+            _STOP.set()  # the jobs already queued must not start
+            raise
+        while pending:
+            try:
+                for future in as_completed(list(pending)):
+                    i = pending[future]
+                    results[i] = result = future.result()
+                    print(json.dumps({
+                        "job": i + 1, "ok": result["ok"], "output": options[i].output,
+                        **{k: v for k, v in result.items() if k in _BATCH_REPORT and v not in (None, [])},
+                    }), flush=True)
+                    del pending[future]
+                    print(f"[{len(jobs) - len(pending)}/{len(jobs)}] {'done' if result['ok'] else 'ERROR: ' + result['error']} "
+                          f"({options[i].output})", file=sys.stderr)
+            except KeyboardInterrupt:
+                if _STOP.is_set():
+                    for i in pending.values():
+                        print(json.dumps({"job": i + 1, "ok": False, "output": options[i].output, "error": "Stopped while running.",
+                                          "error_type": "interrupted", "retry_safe": False, "maybe_billed": True}))
+                    sys.stdout.flush()
+                    os._exit(130)  # a normal exit would wait for the threads
+                _STOP.set()
+                print("Stopping: waiting for the requests already sent, because they are paid for.", file=sys.stderr)
+
+    summary: dict[str, Any] = {
+        "ok": all(r["ok"] for r in results), "batch": True, **({"interrupted": True} if _STOP.is_set() else {}),
+        "done": sum(r["ok"] for r in results), "failed": sum(not r["ok"] for r in results),
+        "cost_usd": round(sum(r.get("cost_usd") or 0 for r in results), 4),
+    }
+    unknown = sum(r.get("cost_usd") is None and (r["ok"] or r["maybe_billed"]) for r in results)
+    if unknown:
+        summary["jobs_with_unknown_cost"] = unknown
+    tiles = [(f"{n}: {job.output.name}", Path(r["preview"])) for n, (job, r) in enumerate(zip(jobs, results), 1) if r.get("preview")]
+    if tiles:
+        name = zlib.crc32("\n".join(str(job.output) for job in jobs).encode())
+        with tempfile.TemporaryDirectory() as folder:
+            tiled = Path(folder) / "sheet.jpg"
+            try:
+                if build_contact_sheet(tiles, tiled, columns=math.ceil(math.sqrt(len(tiles))), tile="512x512>"):
+                    sheet = state_path(f"previews/batch-{name:08x}.jpg")
+                    replace_file(sheet, tiled.read_bytes())
+                    summary["sheet"] = str(sheet)
+            except OSError as e:
+                print(f"WARNING: no contact sheet made: {e}", file=sys.stderr)
+    return summary
+
+
+_BATCH_REPORT = {
+    "width", "height", "cost_usd", "elapsed_seconds", "warnings", "error", "error_type", "retry_safe", "maybe_billed", "recovered",
+}
+
+
+def main() -> dict[str, Any] | None:
+    """Parse arguments, then generate, analyze, run a batch, or print a report.
+
+    Returns:
+        The result JSON, or None after a plain-text report.
+    """
+    args = parse_args()
+    global _ALLOW_EXTERNAL_INPUT, _ALLOW_EXTERNAL_OUTPUT
+    _ALLOW_EXTERNAL_INPUT = args.allow_external_input
+    _ALLOW_EXTERNAL_OUTPUT = args.allow_external_output
+    setup_logging(debug=args.debug, verbose=args.verbose)
+    log.debug(f"Python {sys.version}; {__file__}; cwd {os.getcwd()}")
+
+    if args.costs:
+        return display_costs()
+    if args.list_models:
+        return list_models(args.list_models)
+    _load_dotenv()
+    if args.batch:
+        return run_batch(args)
+
+    analysis = args.analyze or args.analyze_video
+    if args.analyze and args.analyze_video:
+        raise Failure("--analyze and --analyze-video are mutually exclusive")
+    if analysis:
+        mode_flag = "--analyze" if args.analyze else "--analyze-video"
+        if not args.ref:
+            raise Failure(f"{mode_flag} needs {'an image' if args.analyze else 'a video (file or URL)'} via -r")
+        if args.transparent or args.aspect_ratio or args.image_size:
+            raise Failure(f"{mode_flag} is incompatible with --transparent, --aspect-ratio and --image-size")
+    if args.analyze_video and len(args.ref) != 1:
+        raise Failure("--analyze-video accepts exactly one video source (-r)")
+    if args.analyze_video and args.provider != "openrouter":
+        raise Failure("--analyze-video requires --provider openrouter")
+    for flag, value in (("--prose", args.prose), ("--contact-sheet", args.contact_sheet), ("--verify", args.verify)):
+        if value and not args.analyze_video:
+            raise Failure(f"{flag} only applies to --analyze-video")
+    if not analysis and not args.output:
+        raise Failure("--output is required")
+
+    if analysis and args.prompt is None and not args.prompt_file:
+        args.prompt = (
+            (DEFAULT_VIDEO_PROMPT_PROSE if args.prose else DEFAULT_VIDEO_PROMPT_JSON) if args.analyze_video
+            else "Describe this image in detail. Include the subject, style, colors, "
+                 "composition, mood, and any text visible in the image."
+        )
+    if args.analyze_video:
+        return analyze_video(args)
+    if args.analyze:
+        return analyze_images(args)
+    job = prepare(args)
+    if args.dry_run:
+        return describe(job)
+    print(f"Generating with {job.model}. This can take a few minutes.", file=sys.stderr)
+    return generate(job, build_routes(args.provider, job.model, job.api == "images"), args.preview)
+
+
+class Job(NamedTuple):
+    """One checked image request, ready to send."""
+
+    args: argparse.Namespace
+    model: str
+    api: str  # "images", "chat" or "google"
+    output: Path
+    sidecar: Path
+    prompt: str
+    green_screen: bool
+    body: dict[str, Any]
+
+
+def describe(job: Job) -> dict[str, Any]:
+    """--dry-run result: what would be sent, without the prompt or image data."""
+    return {"output": str(job.output), **describe_request(job.model, job.api, job.args.ref, job.body)}
+
+
+def describe_request(model: str, api: str, refs: list[str] | None, body: dict[str, Any]) -> dict[str, Any]:
+    hidden = ("model", "prompt", "messages", "contents", "input_references", "response_format")
+    return {
+        "ok": True, "dry_run": True, "model": model, "api": api,
+        "options": {k: v for k, v in body.items() if k not in hidden},
+        "refs": len(refs or []), "request_bytes": len(json.dumps(body)),
+    }
+
+
+def prepare(args: argparse.Namespace) -> Job:
+    """Check every option and input of one image and build its request; sends and writes nothing."""
+    model, modalities = resolve_model(args.model, args.provider)
+    entry = registry_entry(model) or {}
+    images_api = entry.get("api") == "images"
+    check_options(args, model, entry)
+    caps = entry.get("caps", {})
+    native_alpha = bool(args.transparent and renders_alpha(entry))
+    green_screen = bool(args.transparent and not native_alpha)
+
+    output, sidecar = check_output(args.output)
+    if args.prompt_file and args.prompt_file != "-" and same_file(args.prompt_file, sidecar):
+        raise Failure(f"This run writes its settings to {sidecar.name}, which is your prompt file. Rename one of them.")
+    if args.transparent and output.suffix.lower() in (".jpg", ".jpeg"):
+        raise Failure("--transparent requires a PNG or WebP --output — JPEG has no alpha channel.")
+    if green_screen and not (shutil.which("ffmpeg") and find_imagemagick()):
+        alpha = [k for k, e in MODEL_REGISTRY.items() if renders_alpha(e)]
+        raise Failure(f"-t on this model needs ffmpeg and ImageMagick (brew install ffmpeg imagemagick). "
+                      f"Models with real alpha need neither: {', '.join(alpha)}")
     prompt = resolve_prompt(args)
+    refs = load_references(tuple(args.ref or ()), entry.get("max_ref_bytes", MAX_REFERENCE_BYTES), entry.get("min_ref_side", 1))
 
-    # Inject green screen instructions for (non-native) transparent mode
-    if args.transparent and not native_transparent:
-        prompt += (
+    sent_prompt = prompt
+    if green_screen:
+        sent_prompt += (
             "\n\nIMPORTANT: Place the subject on a perfectly solid, flat, bright green "
             "background (#00FF00). No shadows, no gradients, no floor reflections — "
             "just pure #00FF00 green everywhere behind the subject."
         )
-
-    # In JSON mode, ensure a user-supplied prompt still carries the schema/anti-
-    # confabulation guidance (the default JSON prompt already includes it).
-    if video_json_mode and prompt != DEFAULT_VIDEO_PROMPT_JSON:
-        prompt += VIDEO_JSON_DIRECTIVE
-
-    # Override modalities for analyze mode (text-only output)
-    if args.analyze:
-        modalities = ["text"]
-        print("Mode: analyze (text-only output)", file=sys.stderr)
-    elif args.analyze_video:
-        modalities = ["text"]
-        print(f"Mode: analyze-video ({'structured JSON' if video_json_mode else 'prose'} output)", file=sys.stderr)
-
-    print(f"Provider: {args.provider}", file=sys.stderr)
-    print(f"Model: {model}", file=sys.stderr)
-    if images_api:
-        print("API: images (/v1/images)", file=sys.stderr)
-    else:
-        print(f"Modalities: {', '.join(modalities)}", file=sys.stderr)
-    print(f"Prompt: {prompt[:100]}{'...' if len(prompt) > 100 else ''}", file=sys.stderr)
-    if args.aspect_ratio:
-        print(f"Aspect ratio: {args.aspect_ratio}", file=sys.stderr)
-    if args.image_size:
-        print(f"Image size: {args.image_size}", file=sys.stderr)
-    if args.quality:
-        print(f"Quality: {args.quality}", file=sys.stderr)
-
-    # Detect mode
-    mode, config = detect_mode(args.provider)
-    print(f"Mode: {mode}", file=sys.stderr)
-
-    # Build request
-    if mode == "gateway":
-        url = build_gateway_url(args.provider, model, config, images_api=images_api)
-    else:
-        url = build_direct_url(args.provider, model, images_api=images_api)
-
-    headers = build_headers(args.provider, mode, config)
     if images_api:
         body = build_images_request_body(
-            model, prompt, args.aspect_ratio, args.image_size,
+            model, sent_prompt, args.aspect_ratio, args.image_size,
             quality=args.quality,
-            background="transparent" if native_transparent else None,
+            background="transparent" if native_alpha else None,
             # Ask for PNG explicitly: a JPEG provider default has no alpha channel.
-            output_format="png" if native_transparent and "output_format" in caps else None,
-            ref_images=ref_images or None,
+            output_format="png" if native_alpha and "output_format" in caps else None,
+            refs=refs,
         )
     else:
         body = build_request_body(
-            args.provider, model, prompt, args.aspect_ratio, args.image_size,
-            modalities=modalities,
-            ref_images=ref_images if ref_images else None,
-            video_source=video_source,
-            json_schema=VIDEO_JSON_SCHEMA if video_json_mode else None,
-        )
+            args.provider, model, sent_prompt, args.aspect_ratio, args.image_size, modalities=modalities, refs=refs)
+    api = "images" if images_api else "chat" if args.provider == "openrouter" else "google"
+    return Job(args, model, api, output, sidecar, prompt, green_screen, body)
 
-    print(f"URL: {url}", file=sys.stderr)
-    if args.analyze_video:
-        print("Analyzing video (this may take a few minutes for large clips)...", file=sys.stderr)
-    elif args.analyze:
-        print("Analyzing image (this may take up to 2 minutes)...", file=sys.stderr)
-    else:
-        print("Generating image (this may take up to 2 minutes)...", file=sys.stderr)
 
-    # Make request with fallback
-    total_start = time.time()
-    response = None
+def generate(job: Job, routes: list[Route], preview: bool) -> dict[str, Any]:
+    """Send one checked job, save its image, and return the result JSON."""
+    args, model, output = job.args, job.model, job.output
+    refs = args.ref or []
+    start = time.monotonic()
+    reply, (mode, _url, _headers) = post_json(routes, job.body)
+    elapsed = time.monotonic() - start
+    cost = billed_cost(reply)
+
+    def log_result(size_bytes: int = 0, error: str = "") -> None:
+        log_cost(reply, args, model, mode, str(output), elapsed, size_bytes,
+                 quality=args.quality, refs=len(refs), error=error)
+
     try:
-        response = make_request(url, headers, body)
-    except RuntimeError as e:
-        # A 400/422 is a permanent client error — the request body itself is the
-        # problem, so replaying it to direct fails identically (and re-uploads any
-        # large grounding/ref body). Only fall back for errors direct could
-        # plausibly fix (gateway-auth, gateway-specific 5xx, exhausted transients).
-        msg_str = str(e)
-        permanent_client = msg_str.startswith("HTTP 400") or msg_str.startswith("HTTP 422")
-        if mode == "gateway" and config.get("direct_key") and not permanent_client:
-            print(
-                f"Gateway request failed: {e}\nFalling back to direct API...",
-                file=sys.stderr,
-            )
-            log.info("Initiating fallback to direct API")
-            url = build_direct_url(args.provider, model, images_api=images_api)
-            headers = build_headers(args.provider, "direct", config)
-            try:
-                response = make_request(url, headers, body)
-                # Reflect the actual transport used, so the cost log and result
-                # JSON report "direct" (not the failed "gateway") after fallback.
-                mode = "direct"
-            except RuntimeError as e2:
-                print(f"ERROR: Direct API also failed: {e2}", file=sys.stderr)
-                log.debug(f"Both gateway and direct failed. Total time: {time.time() - total_start:.1f}s")
-                if grounding_tmpdir:
-                    shutil.rmtree(grounding_tmpdir, ignore_errors=True)
-                sys.exit(1)
-        else:
-            print(f"ERROR: {e}", file=sys.stderr)
-            log.debug(f"Request failed. Total time: {time.time() - total_start:.1f}s")
-            if grounding_tmpdir:
-                shutil.rmtree(grounding_tmpdir, ignore_errors=True)
-            sys.exit(1)
+        image, notes, count = extract_image(reply, args.provider, job.api == "images")
+    except Failure as e:
+        log_result(error=str(e))
+        e.result.update(maybe_billed=cost != 0, cost_usd=cost)  # an unknown cost is not "free"
+        raise
 
-    # --- Analyze / analyze-video mode: extract text only, no image ---
-    if args.analyze or args.analyze_video:
-        total_elapsed = time.time() - total_start
-        try:
-            if args.provider == "openrouter":
-                analysis_text = extract_text_openrouter(response)
-            else:
-                analysis_text = extract_text_google(response)
-        except RuntimeError as e:
-            print(f"ERROR: {e}", file=sys.stderr)
-            log.debug(f"Text extraction failed. Raw response keys: {list(response.keys()) if response else 'None'}")
-            if grounding_tmpdir:
-                shutil.rmtree(grounding_tmpdir, ignore_errors=True)
-            sys.exit(1)
-
-        print(f"\nAnalysis complete ({total_elapsed:.1f}s)", file=sys.stderr)
-        log.info(f"Total elapsed: {total_elapsed:.1f}s")
-
-        # In structured-JSON mode the model returns a JSON string; parse it so the
-        # result's `analysis` is a structured object. If a model ignored the schema
-        # and returned non-JSON, keep the raw text and flag structured=false.
-        analysis_payload: Any = analysis_text
-        structured_ok = False
-        if video_json_mode:
-            try:
-                analysis_payload = json.loads(analysis_text)
-                structured_ok = True
-            except (json.JSONDecodeError, TypeError):
-                print(
-                    "WARNING: structured-JSON mode but response was not valid JSON; "
-                    "returning raw text (structured=false). Try --prose, or retry.",
-                    file=sys.stderr,
-                )
-                log.debug(f"JSON parse failed; raw head: {str(analysis_text)[:200]}")
-
-        # Log cost entry
-        try:
-            log_cost_entry(
-                response=response,
-                provider=args.provider,
-                model=model,
-                mode=mode,
-                aspect_ratio=None,
-                image_size=None,
-                output_file="(analyze-video)" if args.analyze_video else "(analyze)",
-                size_bytes=0,
-                elapsed_seconds=total_elapsed,
-            )
-        except OSError as e:
-            log.warning(f"Could not log cost entry: {e}")
-
-        # --- Optional second pass: verify the analysis against still frames ---
-        verification: Any = None
-        verification_ok = False
-        if args.verify:
-            if not grounding_sheet or not grounding_frames:
-                print("WARNING: --verify skipped (no extracted frames available).", file=sys.stderr)
-            else:
-                # Send the contact sheet plus up to 6 evenly-spaced full frames.
-                # No video is re-sent — re-sending it would just re-confabulate
-                # from the same pixels rather than check the claims.
-                step = max(1, len(grounding_frames) // 6)
-                picked = grounding_frames[::step][:6]
-                legend = ", ".join(f"frame@{_fmt_ts(ts)}" for ts, _ in picked)
-                analysis_str = (
-                    json.dumps(analysis_payload, indent=2)
-                    if structured_ok else str(analysis_payload)
-                )
-                vprompt = VERIFY_PROMPT_HEADER.format(timestamps=legend, analysis=analysis_str)
-                vimages = [str(grounding_sheet)] + [str(p) for _, p in picked]
-                print(f"Verifying analysis against {len(vimages)} frame image(s)...", file=sys.stderr)
-                vbody = build_request_body(
-                    args.provider, model, vprompt,
-                    analysis_images=vimages,
-                    json_schema=VERIFY_JSON_SCHEMA,
-                )
-                vstart = time.time()
-                try:
-                    try:
-                        vresponse = make_request(url, headers, vbody)
-                    except RuntimeError as ve:
-                        # Match the main call's contract: a transient gateway
-                        # failure on the verify pass retries direct rather than
-                        # degrading. (If the main call already fell back, mode is
-                        # "direct" and url/headers are direct — no double attempt.)
-                        if mode == "gateway" and config.get("direct_key"):
-                            print(
-                                f"Verify gateway request failed: {ve}\nFalling back to direct API...",
-                                file=sys.stderr,
-                            )
-                            vresponse = make_request(
-                                build_direct_url(args.provider, model),
-                                build_headers(args.provider, "direct", config),
-                                vbody,
-                            )
-                        else:
-                            raise
-                    vtext = extract_text_openrouter(vresponse)
-                    try:
-                        verification = json.loads(vtext)
-                        verification_ok = True
-                    except (json.JSONDecodeError, TypeError):
-                        verification = vtext
-                        print("WARNING: verify pass returned non-JSON; keeping raw text.", file=sys.stderr)
-                    velapsed = time.time() - vstart
-                    print(f"Verification complete ({velapsed:.1f}s)", file=sys.stderr)
-                    try:
-                        log_cost_entry(
-                            response=vresponse, provider=args.provider, model=model,
-                            mode=mode, aspect_ratio=None, image_size=None,
-                            output_file="(verify)", size_bytes=0, elapsed_seconds=velapsed,
-                        )
-                    except OSError as e:
-                        log.warning(f"Could not log verify cost entry: {e}")
-                except RuntimeError as e:
-                    print(f"WARNING: --verify pass failed: {e}", file=sys.stderr)
-
-        # Clean up extracted-frame temp dir (the saved --contact-sheet lives
-        # outside it, so it survives). Done before exit; SystemExit still runs no
-        # further code here, so unlink explicitly.
-        if grounding_tmpdir:
-            shutil.rmtree(grounding_tmpdir, ignore_errors=True)
-
-        # Print machine-readable output to stdout
-        result: dict[str, Any] = {
-            "ok": True,
-            "analyze": True,
-            "analysis": analysis_payload,
-            "provider": args.provider,
-            "model": model,
-            "mode": mode,
-            "elapsed_seconds": round(total_elapsed, 1),
-        }
-        if args.analyze_video:
-            result["analyze_video"] = True
-            result["structured"] = structured_ok
-            result["video_source"] = video_source
-            if args.contact_sheet and grounding_sheet:
-                result["contact_sheet"] = str(grounding_sheet)
-            if args.verify:
-                result["verification"] = verification
-                result["verification_structured"] = verification_ok
-        else:
-            result["ref_images"] = len(ref_images)
-        log.debug(f"Result JSON: {json.dumps(result, indent=2)}")
-        print(json.dumps(result))
-        sys.exit(0)
-
-    # --- Image generation mode ---
-
-    # Extract image
+    # From here on the image is paid for: whatever goes wrong, keep its bytes.
     try:
-        if images_api:
-            image_bytes, text_content = extract_image_openrouter_images(response)
-        elif args.provider == "openrouter":
-            image_bytes, text_content = extract_image_openrouter(response)
-        else:
-            image_bytes, text_content = extract_image_google(response)
-    except RuntimeError as e:
-        print(f"ERROR: {e}", file=sys.stderr)
-        log.debug(f"Image extraction failed. Raw response keys: {list(response.keys()) if response else 'None'}")
-        sys.exit(1)
-
-    # Write output (or process transparent mode)
-    assert output_path is not None  # guaranteed by validation above
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    if args.transparent and not native_transparent:
-        # Write to temp file, then process through transparent pipeline
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp_raw:
-            tmp_raw_path = Path(tmp_raw.name)
+        if not image_size(image):
+            raise RuntimeError("the reply is not a PNG, JPEG, WebP or GIF image")
+        cut = remove_green_screen(image) if job.green_screen else image
+        if not image_size(cut) or job.green_screen and max(image_size(cut)[:2]) < 8:
+            raise RuntimeError("nothing was left after removing the green background")
+        final, warnings = convert_image(cut, output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        if any(same_file(output, r) for r in refs):
+            backup = save_spare(output.with_name(f"{output.stem}.before-edit{output.suffix}"), output.read_bytes())
+            print(f"Original kept as {backup}", file=sys.stderr)
+        replace_file(output, final)
+    except (RuntimeError, OSError) as e:
+        log_result(error=str(e))
+        name = f"{output.stem}.raw.{sniff_image_format(image) or 'bin'}"
         try:
-            tmp_raw_path.write_bytes(image_bytes)
-            process_transparent(tmp_raw_path, output_path)
-            # Re-read the processed file for size reporting
-            image_bytes = output_path.read_bytes()
-        finally:
-            tmp_raw_path.unlink(missing_ok=True)
-    else:
-        write_image(image_bytes, output_path)
-        # Re-read: a format conversion changes the bytes (and size) on disk
-        image_bytes = output_path.read_bytes()
-    image_format = sniff_image_format(image_bytes) or "unknown"
+            output.parent.mkdir(parents=True, exist_ok=True)
+            kept = save_spare(output.with_name(name), image)
+        except OSError:
+            kept = save_spare(Path(tempfile.gettempdir(), name), image)
+        raise Failure(
+            f"The image was made but could not be processed: {e}. The unprocessed image is in `recovered`.",
+            "local", maybe_billed=True, cost_usd=cost, recovered=str(kept),
+        ) from e
+    log_result(len(final))
 
-    total_elapsed = time.time() - total_start
-
-    # Save prompt alongside image as .prompt.md
-    prompt_path = output_path.with_suffix(".prompt.md")
+    # The green-screen border is trimmed, so neither ratio nor size can match.
+    ratio, size = (None, None) if job.green_screen else (args.aspect_ratio, args.image_size)
+    found = check_image(final, ratio, size, bool(args.transparent))
+    warnings += found
+    if count > 1:
+        warnings.append(f"the model returned {count} images; only one was saved")
+    settings = {
+        "Model": model, "Provider": f"{args.provider} ({mode})", "Aspect ratio": args.aspect_ratio,
+        "Image size": args.image_size, "Quality": args.quality, "Transparent": "yes" if args.transparent else None,
+        "Reference images": ", ".join(refs), "Elapsed": f"{elapsed:.1f}s",
+    }
     try:
-        prompt_meta = f"# Prompt\n\n"
-        prompt_meta += f"- **Model:** {model}\n"
-        prompt_meta += f"- **Provider:** {args.provider} ({mode})\n"
-        if args.aspect_ratio:
-            prompt_meta += f"- **Aspect ratio:** {args.aspect_ratio}\n"
-        if args.image_size:
-            prompt_meta += f"- **Image size:** {args.image_size}\n"
-        if args.quality:
-            prompt_meta += f"- **Quality:** {args.quality}\n"
-        if args.transparent:
-            prompt_meta += f"- **Transparent:** yes\n"
-        if ref_images:
-            prompt_meta += f"- **Reference images:** {', '.join(ref_images)}\n"
-        prompt_meta += f"- **Elapsed:** {total_elapsed:.1f}s\n"
-        prompt_meta += f"\n## Prompt Text\n\n{prompt}\n"
-        prompt_path.write_text(prompt_meta, encoding="utf-8")
-        log.info(f"Prompt saved: {prompt_path}")
+        job.sidecar.write_text(
+            "# Prompt\n\n" + "".join(f"- **{k}:** {v}\n" for k, v in settings.items() if v)
+            + f"\n## Prompt Text\n\n{job.prompt}\n", encoding="utf-8")
     except OSError as e:
-        log.warning(f"Could not save prompt file: {e}")
+        warnings.append(f"could not save the settings file: {e}")
 
-    # Report success
-    size_kb = len(image_bytes) / 1024
-    print(f"\nImage saved: {output_path} ({size_kb:.1f} KB)", file=sys.stderr)
-    if args.transparent:
-        print("  (transparent background)", file=sys.stderr)
-    if text_content:
-        print(f"Model notes: {text_content}", file=sys.stderr)
-    log.info(f"Total elapsed: {total_elapsed:.1f}s")
-    log.debug(f"Output file: {output_path.resolve()}")
-    log.debug(f"File size: {len(image_bytes)} bytes ({size_kb:.1f} KB)")
-
-    # Log cost entry
-    try:
-        log_cost_entry(
-            response=response,
-            provider=args.provider,
-            model=model,
-            mode=mode,
-            aspect_ratio=args.aspect_ratio,
-            image_size=args.image_size,
-            output_file=str(output_path),
-            size_bytes=len(image_bytes),
-            elapsed_seconds=total_elapsed,
-        )
-    except OSError as e:
-        log.warning(f"Could not log cost entry: {e}")
-
-    # Print machine-readable output to stdout
+    width, height, alpha = image_size(final)
     result = {
         "ok": True,
-        "output": str(output_path),
-        "format": image_format,
-        "size_bytes": len(image_bytes),
+        "output": str(output),
+        "format": sniff_image_format(final),
+        "source_format": sniff_image_format(image),
+        "width": width,
+        "height": height,
+        "size_bytes": len(final),
+        "cost_usd": cost,
         "provider": args.provider,
         "model": model,
         "mode": mode,
-        "elapsed_seconds": round(total_elapsed, 1),
-        "transparent": args.transparent,
-        "ref_images": len(ref_images),
+        "elapsed_seconds": round(elapsed, 1),
+        "transparent": bool(args.transparent) and alpha and _OPAQUE_WARNING not in found,
+        "ref_images": len(refs),
+        "warnings": warnings,
     }
-    log.debug(f"Result JSON: {json.dumps(result, indent=2)}")
-    print(json.dumps(result))
+    copy = make_preview(final, output) if preview else None
+    if copy:
+        result["preview"] = str(copy)
+    for warning in warnings:
+        print(f"WARNING: {output.name}: {warning}", file=sys.stderr)
+    if notes:
+        print(f"Model notes: {notes}", file=sys.stderr)
+    print(f"Image saved: {output} ({width}x{height}, {len(final) / 1024:.0f} KB)", file=sys.stderr)
+    return result
+
+
+def analyze_images(args: argparse.Namespace) -> dict[str, Any]:
+    """Describe the -r images, or answer a question about them."""
+    model, _ = resolve_model(args.model, args.provider)
+    entry = registry_entry(model) or {}
+    check_options(args, model, entry)
+    prompt = resolve_prompt(args)
+    refs = load_references(tuple(args.ref))
+    if entry or args.provider != "openrouter":
+        # Image models answer with a picture unless told to send text only.
+        body = build_request_body(args.provider, model, prompt, modalities=["text"], refs=refs)
+    else:
+        body = build_request_body(args.provider, model, prompt, analysis_images=refs)
+    if args.dry_run:
+        return describe_request(model, "chat" if args.provider == "openrouter" else "google", args.ref, body)
+    routes = build_routes(args.provider, model)
+    print(f"Analyzing with {model}...", file=sys.stderr)
+    text, mode, elapsed, cost, warnings = ask(args, model, routes, body, "(analyze)")
+    return {
+        "ok": True, "analyze": True, "analysis": text, "provider": args.provider, "model": model, "mode": mode,
+        "elapsed_seconds": round(elapsed, 1), "cost_usd": cost, "ref_images": len(refs), "warnings": warnings,
+    }
+
+
+def ask(args: argparse.Namespace, model: str, routes: list[Route], body: dict[str, Any],
+        label: str) -> tuple[str, str, float, float | None, list[str]]:
+    """Send one text-out request, log its cost, and return the answer.
+
+    Returns:
+        Tuple of (text, mode, seconds, billed USD, warnings).
+    """
+    start = time.monotonic()
+    reply, (mode, _url, _headers) = post_json(routes, body)
+    elapsed = time.monotonic() - start
+    cost = billed_cost(reply)
+    try:
+        text = extract_text(reply, args.provider)
+    except Failure as e:
+        log_cost(reply, args, model, mode, label, elapsed, error=str(e))
+        e.result.update(maybe_billed=cost != 0, cost_usd=cost)  # an unknown cost is not "free"
+        raise
+    log_cost(reply, args, model, mode, label, elapsed)
+    choice = _first(reply.get("choices")) or _first(reply.get("candidates"))
+    cut_off = str(choice.get("finish_reason") or choice.get("finishReason")).lower() in ("length", "max_tokens")
+    return text, mode, elapsed, cost, ["the answer was cut off at the model's output limit"] if cut_off else []
+
+
+_JSON_TYPES = {"object": dict, "array": list, "string": str}
+
+
+def matches_schema(value: Any, schema: dict[str, Any]) -> bool:
+    """Whether value has the types, required fields and enum values of our two schemas."""
+    if not isinstance(value, _JSON_TYPES[schema["type"]]) or value not in schema.get("enum", [value]):
+        return False
+    if isinstance(value, list):
+        return all(matches_schema(v, schema["items"]) for v in value)
+    if isinstance(value, dict):
+        return all(k in value for k in schema["required"]) and all(
+            matches_schema(value[k], s) for k, s in schema["properties"].items() if k in value)
+    return True
+
+
+def parse_structured(text: str, schema: dict[str, Any]) -> dict[str, Any] | None:
+    """The reply as an object that fits the schema, else None."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    return data if matches_schema(data, schema["schema"]) else None
+
+
+def check_video_source(source: str) -> None:
+    """Reject a missing, empty or non-file video before anything is sent."""
+    if source.startswith("http://"):
+        print(f"WARNING: cleartext http:// video URL (prefer https): {source}", file=sys.stderr)
+    if source.startswith(("http://", "https://")):
+        return
+    path = _contain_input_path(source, _ALLOW_EXTERNAL_INPUT)
+    if not path.is_file():
+        raise Failure(f"Video file not found (or not a regular file): {source}. A URL must start with http:// or https://")
+    size = path.stat().st_size
+    if size == 0:
+        raise Failure(f"Video file is empty: {source}")
+    with path.open("rb") as f:
+        if b"\0" not in f.read(65536):  # every video container has zero bytes near its start; text has none
+            raise Failure(f"Not a video file: {source}")
+    if path.suffix.lower() not in VIDEO_MIME_MAP:
+        print(f"WARNING: Unusual video extension: {source}", file=sys.stderr)
+    if size > 20 * 1024 * 1024:
+        print(f"WARNING: Video is {size / 1024 / 1024:.1f} MB — large files may be rejected or slow. "
+              f"Consider a hosted URL or a shorter clip.", file=sys.stderr)
+
+
+def analyze_video(args: argparse.Namespace) -> dict[str, Any]:
+    """Describe the -r video as structured JSON or prose, optionally checked against its frames."""
+    model = resolve_video_model(args.model)
+    source = str(args.ref[0])
+    check_video_source(source)
+    sheet_path = _contain_output_path(args.contact_sheet, _ALLOW_EXTERNAL_OUTPUT) if args.contact_sheet else None
+    prompt = resolve_prompt(args)
+    if not args.prose and prompt != DEFAULT_VIDEO_PROMPT_JSON:
+        # A user-supplied prompt still carries the schema and no-guessing guidance.
+        prompt += VIDEO_JSON_DIRECTIVE
+    body = build_request_body(
+        args.provider, model, prompt, video_source=source, json_schema=None if args.prose else VIDEO_JSON_SCHEMA)
+    if args.dry_run:
+        return {**describe_request(model, "chat", args.ref, body), "video_source": source}
+    routes = build_routes(args.provider, model)
+
+    # Frame grounding is an aid: a missing tool or a URL source skips it, and the analysis goes on.
+    frames: list[tuple[float, Path]] = []
+    sheet: Path | None = None
+    if sheet_path or args.verify:
+        which = " / ".join(f for f, on in (("--contact-sheet", sheet_path), ("--verify", args.verify)) if on)
+        if source.startswith(("http://", "https://")):
+            print(f"WARNING: {which} needs local frames; skipped for a URL source.", file=sys.stderr)
+        elif not shutil.which("ffmpeg"):
+            print(f"WARNING: {which} requires ffmpeg (not found); skipped.", file=sys.stderr)
+        else:
+            folder = Path(tempfile.mkdtemp(prefix="aivc_kf_"))
+            atexit.register(shutil.rmtree, folder, ignore_errors=True)
+            print("Extracting keyframes...", file=sys.stderr)
+            frames = extract_keyframes(Path(source), folder) or []
+            # Built under a plain name: ImageMagick gives % and : in a file name a meaning.
+            target = folder / f"contact_sheet{sheet_path.suffix if sheet_path else '.png'}"
+            if not frames:
+                print(f"WARNING: no frames could be extracted; {which} skipped.", file=sys.stderr)
+            elif build_contact_sheet([(_fmt_ts(ts), path) for ts, path in frames], target):
+                sheet = target
+                if sheet_path:
+                    sheet_path.parent.mkdir(parents=True, exist_ok=True)
+                    replace_file(sheet_path, target.read_bytes())
+            else:
+                print("WARNING: contact sheet could not be built.", file=sys.stderr)
+
+    print(f"Analyzing video with {model}. This can take a few minutes...", file=sys.stderr)
+    text, mode, elapsed, cost, warnings = ask(args, model, routes, body, "(analyze-video)")
+    analysis = None if args.prose else parse_structured(text, VIDEO_JSON_SCHEMA)
+    if analysis is None and not args.prose:
+        warnings.append("the model ignored the JSON schema; `analysis` is its raw text")
+
+    result: dict[str, Any] = {
+        "ok": True, "analyze": True, "analysis": text if analysis is None else analysis, "provider": args.provider,
+        "model": model, "mode": mode, "elapsed_seconds": round(elapsed, 1), "cost_usd": cost, "analyze_video": True,
+        "structured": analysis is not None, "video_source": source, "warnings": warnings,
+    }
+    if sheet_path and sheet:
+        result["contact_sheet"] = str(sheet_path)
+    if args.verify:
+        verification, check_cost = verify_analysis(args, model, routes, mode, result["analysis"], frames, sheet) if frames else (None, 0)
+        result["verification"] = verification
+        result["verification_structured"] = isinstance(verification, dict)
+        if verification is None:
+            warnings.append("the analysis was not checked against the frames; see stderr")
+        if cost is not None and check_cost is None:
+            warnings.append(f"cost_usd is unknown: the analysis cost {cost} USD, the check did not report its price")
+        result["cost_usd"] = None if cost is None or check_cost is None else round(cost + check_cost, 6)
+    return result
+
+
+def verify_analysis(
+    args: argparse.Namespace, model: str, routes: list[Route], mode: str, analysis: Any,
+    frames: list[tuple[float, Path]], sheet: Path | None,
+) -> tuple[Any, float | None]:
+    """Second pass: check the analysis against up to 6 still frames, first and last included.
+
+    No video is re-sent: that would repeat the same mistakes from the same
+    pixels rather than check the claims. A failure here never loses the analysis.
+
+    Returns:
+        Tuple of (checked claims, raw text, or None on failure; billed USD, None when unknown).
+    """
+    count = min(6, len(frames))
+    picked = [frames[round(i * (len(frames) - 1) / max(1, count - 1))] for i in range(count)]
+    prompt = VERIFY_PROMPT_HEADER.format(
+        timestamps=", ".join(f"frame@{_fmt_ts(ts)}" for ts, _ in picked),
+        analysis=analysis if isinstance(analysis, str) else json.dumps(analysis, indent=2),
+    )
+    print(f"Checking the analysis against {len(picked)} frames...", file=sys.stderr)
+    start = time.monotonic()
+    cost: float | None = None
+    try:
+        images = [encode_image(p.read_bytes()) for p in ([sheet] if sheet else []) + [p for _, p in picked]]
+        body = build_request_body(args.provider, model, prompt, analysis_images=images, json_schema=VERIFY_JSON_SCHEMA)
+        # Start with the route that just worked.
+        reply, (mode, _url, _headers) = post_json(routes[[r[0] for r in routes].index(mode):], body)
+        cost = billed_cost(reply)
+        log_cost(reply, args, model, mode, "(verify)", time.monotonic() - start)
+        text = extract_text(reply, args.provider)
+    except OSError as e:
+        print(f"WARNING: --verify skipped, a frame could not be read: {e}", file=sys.stderr)
+        return None, 0
+    except Failure as e:
+        print(f"WARNING: --verify pass failed: {e}", file=sys.stderr)
+        return None, 0 if cost is None and e.result["error_type"] != "no_text" and not e.result["maybe_billed"] else cost
+    checked = parse_structured(text, VERIFY_JSON_SCHEMA)
+    if checked is None:
+        print("WARNING: --verify reply ignored the JSON schema; keeping its raw text.", file=sys.stderr)
+    return checked if checked is not None else text, cost
+
+
+def cli() -> None:
+    """Run main() and print its result; every failure ends in one JSON line on stdout too."""
+    signal.signal(signal.SIGTERM, signal.default_int_handler)  # a tool's time limit counts as Ctrl-C
+    try:
+        try:
+            result = main()
+        except Failure:
+            raise
+        except KeyboardInterrupt as e:
+            raise Failure("Stopped. A request that was already sent may still be billed.", "interrupted", maybe_billed=True, code=130) from e
+        except Exception as e:
+            traceback.print_exc()
+            raise Failure(f"Unexpected {type(e).__name__}: {e}", "internal", maybe_billed=True) from e
+    except Failure as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        print(json.dumps(e.result))
+        sys.exit(e.code)
+    if result:
+        print(json.dumps(result))
+        sys.exit(0 if result["ok"] else 1)
 
 
 if __name__ == "__main__":
-    main()
+    cli()
